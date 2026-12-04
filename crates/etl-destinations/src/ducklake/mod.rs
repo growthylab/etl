@@ -8,6 +8,8 @@ mod encoding;
 mod external_maintenance;
 mod inline_size;
 mod key_set;
+#[cfg(test)]
+mod log_capture;
 mod metrics;
 mod replay_epoch;
 mod schema;
@@ -133,8 +135,8 @@ pub use core::{
 #[cfg(feature = "test-utils")]
 pub use batches::{
     arm_fail_after_atomic_batch_commit_once_for_tests,
-    arm_fail_after_copy_batch_commit_once_for_tests, ducklake_staging_table_creations_for_tests,
-    reset_ducklake_test_hooks,
+    arm_fail_after_copy_batch_commit_once_for_tests, arm_lose_batch_commits_for_tests,
+    ducklake_staging_table_creations_for_tests, reset_ducklake_test_hooks,
 };
 #[cfg(feature = "test-utils")]
 pub use client::set_slow_blocking_operation_ms_for_tests;
