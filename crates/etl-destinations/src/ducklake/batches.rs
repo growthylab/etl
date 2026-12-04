@@ -2372,7 +2372,7 @@ impl ReusableStagingTable {
              select {column_list} from {target_table} limit 0;"
         ))
         .map_err(|error| {
-            tracing::error!(error = %query_log_detail(&error), "error creating temporary table");
+            warn!(error = %query_log_detail(&error), "error creating temporary table");
 
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
@@ -2393,7 +2393,7 @@ impl ReusableStagingTable {
             "insert into {target_table} ({column_list}) select {column_list} from {staging_table};"
         );
         conn.execute_batch(&sql).map_err(|error| {
-            tracing::error!(error = %query_log_detail(&error), "error inserting rows");
+            warn!(error = %query_log_detail(&error), "error inserting rows");
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
                 "DuckLake INSERT SELECT failed",
@@ -2413,7 +2413,7 @@ impl ReusableStagingTable {
         let staging_table = quote_identifier(&self.staging_name);
         let sql = format!("truncate table {staging_table};");
         conn.execute_batch(&sql).map_err(|error| {
-            tracing::error!(error = %query_log_detail(&error), "error clear staging");
+            warn!(error = %query_log_detail(&error), "error clear staging");
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
                 "DuckLake staging table clear failed",
@@ -2428,7 +2428,7 @@ impl ReusableStagingTable {
         match prepared_rows {
             PreparedRows::Appender(all_values) => {
                 let mut appender = conn.appender(&self.staging_name).map_err(|error| {
-                    tracing::error!(error = %query_log_detail(&error), "error appender");
+                    warn!(error = %query_log_detail(&error), "error appender");
                     etl_error!(
                         ErrorKind::DestinationQueryFailed,
                         "DuckLake staging appender creation failed",
@@ -2438,7 +2438,7 @@ impl ReusableStagingTable {
                 for values in all_values {
                     appender.append_row(duckdb::appender_params_from_iter(values)).map_err(
                         |err| {
-                            tracing::error!(error = %query_log_detail(&err), "error append row");
+                            warn!(error = %query_log_detail(&err), "error append row");
                             etl_error!(
                                 ErrorKind::DestinationQueryFailed,
                                 "DuckLake staging append_row failed",
@@ -2448,7 +2448,7 @@ impl ReusableStagingTable {
                     )?;
                 }
                 appender.flush().map_err(|err| {
-                    tracing::error!(error = %query_log_detail(&err), "error flush");
+                    warn!(error = %query_log_detail(&err), "error flush");
                     etl_error!(
                         ErrorKind::DestinationQueryFailed,
                         "DuckLake staging appender flush failed",
@@ -2458,7 +2458,7 @@ impl ReusableStagingTable {
             }
             PreparedRows::ArrowRecordBatch(record_batch) => {
                 let mut appender = conn.appender(&self.staging_name).map_err(|error| {
-                    tracing::error!(error = %query_log_detail(&error), "error appender");
+                    warn!(error = %query_log_detail(&error), "error appender");
                     etl_error!(
                         ErrorKind::DestinationQueryFailed,
                         "DuckLake staging appender creation failed",
@@ -2466,7 +2466,7 @@ impl ReusableStagingTable {
                     )
                 })?;
                 appender.append_record_batch(record_batch.clone()).map_err(|err| {
-                    tracing::error!(error = %query_log_detail(&err), "error append record batch");
+                    warn!(error = %query_log_detail(&err), "error append record batch");
                     etl_error!(
                         ErrorKind::DestinationQueryFailed,
                         "DuckLake staging append_record_batch failed",
@@ -2474,7 +2474,7 @@ impl ReusableStagingTable {
                     )
                 })?;
                 appender.flush().map_err(|err| {
-                    tracing::error!(error = %query_log_detail(&err), "error flush");
+                    warn!(error = %query_log_detail(&err), "error flush");
                     etl_error!(
                         ErrorKind::DestinationQueryFailed,
                         "DuckLake staging appender flush failed",
@@ -2667,6 +2667,13 @@ impl DuckLakeCopyAccumulator {
 }
 
 /// Applies one atomic per-table batch in a single DuckLake transaction.
+///
+/// Every call is one attempt of [`apply_table_batch_with_retry`], which logs
+/// each retry at WARN and returns the error only once retries are exhausted;
+/// the callers that receive it log ERROR. Failures here, including DuckLake
+/// exhausting `ducklake_max_retry_count` at COMMIT (the designed hand-off to
+/// the batch retry), therefore log at WARN: an ERROR for an attempt that the
+/// next retry commits is a false error-group alert (bayes#1988).
 fn apply_table_batch(
     conn: &duckdb::Connection,
     batch: &PreparedDuckLakeTableBatch,
@@ -2689,7 +2696,7 @@ fn apply_table_batch(
     info!("ducklake atomic batch started");
 
     conn.execute_batch("BEGIN TRANSACTION").map_err(|error| {
-        tracing::error!(error = %query_log_detail(&error), "error transaction");
+        warn!(error = %query_log_detail(&error), "error transaction");
         etl_error!(
             ErrorKind::DestinationQueryFailed,
             "DuckLake BEGIN TRANSACTION failed",
@@ -2735,7 +2742,7 @@ fn apply_table_batch(
                     let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
                     if let Err(error) = &result {
                         #[cfg(feature = "ducklake-query-error-details")]
-                        tracing::error!(mutation = ?prepared_mutation,
+                        warn!(mutation = ?prepared_mutation,
                             insert_column_names = ?batch.insert_column_names,
                             "ducklake failed operation original input");
                         warn!(elapsed_ms, batch_elapsed_ms,
@@ -2763,6 +2770,8 @@ fn apply_table_batch(
         } else {
             insert_applied_batch_marker(conn, batch)?;
         }
+        #[cfg(feature = "test-utils")]
+        maybe_lose_batch_commit_for_tests(conn, &batch.table_name)?;
         Ok(())
     })();
 
@@ -2773,8 +2782,11 @@ fn apply_table_batch(
                 "ducklake batch committing"
             );
             let commit_started = Instant::now();
-            conn.execute_batch("COMMIT").map_err(|error| {
-                tracing::error!(error = %query_log_detail(&error), commit_elapsed_ms = commit_started.elapsed().as_millis() as u64, "error commit");
+            let commit_result = conn.execute_batch("COMMIT");
+            #[cfg(feature = "test-utils")]
+            super::core::restore_retry_count_after_competing_snapshot_for_tests(conn);
+            commit_result.map_err(|error| {
+                warn!(error = %query_log_detail(&error), commit_elapsed_ms = commit_started.elapsed().as_millis() as u64, "error commit");
                 reusable_staging_table.cleanup(conn);
                 etl_error!(
                     ErrorKind::DestinationQueryFailed,
@@ -2840,7 +2852,7 @@ fn apply_truncate_batch_action(
     let target_table = qualified_lake_table_name(table_name);
     let sql = format!("TRUNCATE TABLE {target_table};");
     conn.execute_batch(&sql).map_err(|error| {
-        tracing::error!(error = %query_log_detail(&error), "error truncating table");
+        warn!(error = %query_log_detail(&error), "error truncating table");
         etl_error!(
             ErrorKind::DestinationQueryFailed,
             "DuckLake TRUNCATE TABLE failed",
@@ -2939,7 +2951,7 @@ fn apply_delete_mutation(
         conn.execute_batch(&sql_query).map_err(|error| {
             let duckdb_interrupted = is_duckdb_interrupt_error(&error);
             let error = DuckDbSensitiveQueryError { error, sql: sql_query.clone() };
-            tracing::error!(
+            warn!(
                 error = %query_log_detail(&error),
                 table = %batch.table_name,
                 batch_id = %batch.batch_id,
@@ -2994,7 +3006,7 @@ fn apply_update_mutation(
     let sql_query = format!("UPDATE {target_table} SET {set_clause} WHERE {predicate};");
     conn.execute_batch(&sql_query).map_err(|error| {
         let error = DuckDbSensitiveQueryError { error, sql: sql_query.clone() };
-        tracing::error!(error = %query_log_detail(&error), table = %table_name, "error updating rows");
+        warn!(error = %query_log_detail(&error), table = %table_name, "error updating rows");
         etl_error!(
             ErrorKind::DestinationQueryFailed,
             "DuckLake UPDATE failed",
@@ -3079,16 +3091,15 @@ fn insert_rows_into_staging_with_sql(
     let staging_table = quote_identifier(staging);
     for chunk in row_literals.chunks(SQL_INSERT_BATCH_SIZE) {
         let sql = format!("INSERT INTO {staging_table} VALUES {};", chunk.join(", "));
-        conn.execute_batch(&sql)
-            .map_err(|err| {
-                let err = DuckDbSensitiveQueryError { error: err, sql: sql.clone() };
-                tracing::error!(error = %query_log_detail(&err), "error insert_rows_into_staging_with_sql");
-                etl_error!(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake staging row insert failed",
-                    source: err
-                )
-            })?;
+        conn.execute_batch(&sql).map_err(|err| {
+            let err = DuckDbSensitiveQueryError { error: err, sql: sql.clone() };
+            warn!(error = %query_log_detail(&err), "error insert_rows_into_staging_with_sql");
+            etl_error!(
+                ErrorKind::DestinationQueryFailed,
+                "DuckLake staging row insert failed",
+                source: err
+            )
+        })?;
     }
 
     Ok(())
@@ -3118,10 +3129,37 @@ pub fn arm_fail_after_copy_batch_commit_once_for_tests(table_name: &str) {
     *FAIL_AFTER_COPY_BATCH_COMMIT_TABLE.lock() = Some(table_name.to_owned());
 }
 
+/// Remaining atomic batch commits that must lose the snapshot race, by table
+/// id.
+#[cfg(feature = "test-utils")]
+static LOSE_BATCH_COMMITS: LazyLock<Mutex<Option<(String, usize)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Makes the next `commits` atomic batch commits for `table_name` lose the
+/// catalog snapshot race to a concurrent writer.
+#[cfg(feature = "test-utils")]
+pub fn arm_lose_batch_commits_for_tests(table_name: &str, commits: usize) {
+    *LOSE_BATCH_COMMITS.lock() = Some((table_name.to_owned(), commits));
+}
+
+/// Commits a competing snapshot before an armed atomic batch commits.
+#[cfg(feature = "test-utils")]
+fn maybe_lose_batch_commit_for_tests(
+    conn: &duckdb::Connection,
+    table_name: &DuckLakeTableName,
+) -> EtlResult<()> {
+    if super::core::take_armed_lost_commit_for_tests(&LOSE_BATCH_COMMITS, table_name) {
+        super::core::commit_competing_snapshot_for_tests(conn)?;
+    }
+
+    Ok(())
+}
+
 /// Clears DuckLake destination test hooks.
 #[cfg(feature = "test-utils")]
 pub fn reset_ducklake_test_hooks() {
     *FAIL_AFTER_ATOMIC_BATCH_COMMIT_TABLE.lock() = None;
+    *LOSE_BATCH_COMMITS.lock() = None;
     *FAIL_AFTER_COPY_BATCH_COMMIT_TABLE.lock() = None;
     STAGING_TABLE_CREATIONS_BY_TABLE.lock().clear();
 }
@@ -5370,5 +5408,63 @@ mod tests {
 
         assert_eq!(grouped_rows, ordered_rows);
         assert!(grouped_rows.contains(&(6, "patched-6".to_owned(), "newer-toast-6".to_owned())));
+    }
+
+    /// A COMMIT that loses the DuckLake snapshot race fails one attempt that
+    /// the batch retry then commits. Production logged that attempt at ERROR
+    /// and raised a false error-group alert for every recovered race
+    /// (bayes#1988); the attempt must log WARN only.
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn a_commit_that_loses_the_snapshot_race_logs_no_errors() {
+        let schema = toast_replicated_schema();
+        let (_lake_dir, conn) = seeded_toast_lake(&[]);
+        conn.execute_batch(&format!(
+            "create table lake.{SHARED_STREAMING_PROGRESS_TABLE} (table_name varchar, \
+             replay_epoch varchar, last_commit_lsn ubigint, last_tx_ordinal ubigint, updated_at \
+             timestamptz);"
+        ))
+        .unwrap();
+        let mut batch = make_prepared_batch(ducklake_table_name());
+        batch.insert_column_names = replicated_column_names(&schema);
+        batch.last_sequence_key = Some(EventSequenceKey::new(PgLsn::from(100), 0));
+        batch.action = PreparedDuckLakeTableBatchAction::Mutation(
+            prepare_table_mutations(
+                &schema,
+                vec![TableMutation::Insert(TableRow::new(vec![
+                    Cell::I32(1),
+                    Cell::String("raced".to_owned()),
+                    Cell::String("payload".to_owned()),
+                ]))],
+            )
+            .unwrap(),
+        );
+        let progress_table = StreamingProgressTable::default();
+        let context = DuckLakeBlockingOperationContext::for_tests();
+        let logs = crate::ducklake::log_capture::LevelCapture::default();
+
+        arm_lose_batch_commits_for_tests(&ducklake_table_name().id(), 1);
+        let (lost, retried) = tracing::subscriber::with_default(logs.clone(), || {
+            let lost = apply_table_batch(&conn, &batch, &context, &progress_table);
+            let retried = apply_table_batch(&conn, &batch, &context, &progress_table);
+            (lost, retried)
+        });
+
+        let lost = lost.expect_err("the armed COMMIT must lose the snapshot race");
+        assert!(
+            format!("{lost:?}").contains("maximum retry count"),
+            "expected DuckLake's snapshot conflict, got {lost:?}"
+        );
+        retried.unwrap();
+        assert_eq!(logs.messages(tracing::Level::ERROR), Vec::<String>::new());
+        assert!(logs.messages(tracing::Level::WARN).contains(&"error commit".to_owned()));
+        let rows: Vec<(i32, String)> = conn
+            .prepare("select id, name from lake.public.users")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, "raced".to_owned())]);
     }
 }

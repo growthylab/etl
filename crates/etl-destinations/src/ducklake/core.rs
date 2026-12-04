@@ -4522,28 +4522,45 @@ pub fn arm_lose_schema_commits_for_tests(table_name: &str, commits: usize) {
     *LOSE_SCHEMA_COMMITS.lock() = Some((table_name.to_owned(), commits));
 }
 
-/// Commits a competing snapshot from another connection while the schema
-/// change transaction is still open, and disables DuckLake's own commit retry
-/// so the next COMMIT fails with the duplicate snapshot id.
+/// Commits a competing snapshot before an armed schema change commits.
 #[cfg(feature = "test-utils")]
 fn maybe_commit_competing_snapshot_before_schema_commit_for_tests(
     conn: &duckdb::Connection,
     table_name: &DuckLakeTableName,
 ) -> EtlResult<()> {
-    {
-        let mut armed = LOSE_SCHEMA_COMMITS.lock();
-        let Some((table, remaining)) = armed.as_mut() else {
-            return Ok(());
-        };
-        if table.as_str() != table_name.id().as_str() {
-            return Ok(());
-        }
-        *remaining -= 1;
-        if *remaining == 0 {
-            *armed = None;
-        }
+    if take_armed_lost_commit_for_tests(&LOSE_SCHEMA_COMMITS, table_name) {
+        commit_competing_snapshot_for_tests(conn)?;
     }
 
+    Ok(())
+}
+
+/// Consumes one armed lost commit for `table_name`, if any remain.
+#[cfg(feature = "test-utils")]
+pub(super) fn take_armed_lost_commit_for_tests(
+    armed: &Mutex<Option<(String, usize)>>,
+    table_name: &DuckLakeTableName,
+) -> bool {
+    let mut armed = armed.lock();
+    let Some((table, remaining)) = armed.as_mut() else {
+        return false;
+    };
+    if table.as_str() != table_name.id().as_str() {
+        return false;
+    }
+    *remaining -= 1;
+    if *remaining == 0 {
+        *armed = None;
+    }
+    true
+}
+
+/// Commits a competing snapshot from another connection while `conn` still
+/// holds an open transaction, and disables DuckLake's own commit retry so the
+/// next COMMIT fails exactly like production does once DuckLake exhausts
+/// `ducklake_max_retry_count`.
+#[cfg(feature = "test-utils")]
+pub(super) fn commit_competing_snapshot_for_tests(conn: &duckdb::Connection) -> EtlResult<()> {
     let to_etl_error = |source: duckdb::Error| {
         etl_error!(
             ErrorKind::DestinationQueryFailed,
@@ -4568,9 +4585,9 @@ fn maybe_commit_competing_snapshot_before_schema_commit_for_tests(
         .map_err(to_etl_error)
 }
 
-/// Restores the configured DuckLake commit retry after a hooked schema commit.
+/// Restores the configured DuckLake commit retry after a hooked commit.
 #[cfg(feature = "test-utils")]
-fn restore_retry_count_after_competing_snapshot_for_tests(conn: &duckdb::Connection) {
+pub(super) fn restore_retry_count_after_competing_snapshot_for_tests(conn: &duckdb::Connection) {
     if let Some(configured) = OVERRIDDEN_SCHEMA_COMMIT_RETRY_COUNT.lock().take() {
         let _ = conn.execute_batch(&format!("SET ducklake_max_retry_count = {configured}"));
     }
@@ -4845,8 +4862,12 @@ mod tests {
         TableCopyBatchId::new(TableCopyAttemptId::from_u128(1), batch_id)
     }
 
+    /// A table batch that exhausts its retries reaches this drain, which must
+    /// keep logging ERROR now that each failed attempt logs WARN (bayes#1988).
     #[tokio::test]
     async fn failing_table_does_not_abort_other_accepted_work() {
+        let logs = crate::ducklake::log_capture::LevelCapture::default();
+        let _logs = tracing::subscriber::set_default(logs.clone());
         let completed = Arc::new(AtomicBool::new(false));
         let other_completed = Arc::clone(&completed);
         let mut tasks = tokio::task::JoinSet::new();
@@ -4861,6 +4882,7 @@ mod tests {
         assert!(finish_table_tasks(&mut tasks).await.is_err());
         assert!(completed.load(Ordering::SeqCst));
         assert!(tasks.is_empty());
+        assert_eq!(logs.messages(tracing::Level::ERROR), ["ducklake table task failed"; 2]);
     }
 
     #[test]
