@@ -1,6 +1,10 @@
 use core::str;
 
-use etl_postgres::type_utils::is_array_type;
+use etl_postgres::{
+    numeric::PgNumeric,
+    schema::{NumericModifiers, numeric_modifiers},
+    type_utils::is_array_type,
+};
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
@@ -17,6 +21,7 @@ use crate::{
             parse_postgres_timestamptz, parse_postgres_timetz,
         },
     },
+    schema::ColumnSchema,
 };
 
 /// Converts a Postgres text-format string to a typed [`Cell`] value.
@@ -116,11 +121,11 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
         ),
         Type::TIMESTAMPTZ => {
             let val = parse_postgres_timestamptz(str)?;
-            Ok(Cell::TimestampTz(val.into()))
+            Ok(Cell::TimestampTz(val))
         }
         Type::TIMESTAMPTZ_ARRAY => parse_cell_from_postgres_text_array(
             str,
-            |str| Ok(Some(parse_postgres_timestamptz(str)?.into())),
+            |str| Ok(Some(parse_postgres_timestamptz(str)?)),
             ArrayCell::TimestampTz,
         ),
         Type::UUID => {
@@ -132,10 +137,7 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             |str| Ok(Some(Uuid::parse_str(str)?)),
             ArrayCell::Uuid,
         ),
-        Type::JSON | Type::JSONB => {
-            let val = serde_json::from_str(str)?;
-            Ok(Cell::Json(val))
-        }
+        Type::JSON | Type::JSONB => parse_json_cell(str),
         Type::JSON_ARRAY | Type::JSONB_ARRAY => parse_cell_from_postgres_text_array(
             str,
             |str| Ok(Some(serde_json::from_str(str)?)),
@@ -148,10 +150,17 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
         Type::OID_ARRAY => {
             parse_cell_from_postgres_text_array(str, |str| Ok(Some(str.parse()?)), ArrayCell::U32)
         }
-        // [`Cell`] is only the internal Rust value representation. The source
-        // Postgres type is still available from the corresponding
-        // [`ColumnSchema`], so values that do not need a specialized Rust type
-        // preserve their Postgres text output here.
+        // `box` is the only built-in type whose array elements are separated by
+        // `;` instead of `,`, because its text output itself contains commas.
+        Type::BOX_ARRAY => parse_cell_from_postgres_text_array_with_delimiter(
+            str,
+            ';',
+            |str| Ok(Some(str.to_owned())),
+            ArrayCell::String,
+        ),
+        // [`Cell`] is only the internal Rust value representation. The source Postgres type is
+        // still available from the corresponding [`ColumnSchema`], so values that do not need a
+        // specialized Rust type preserve their Postgres text output here.
         _ if is_array_type(typ) => parse_cell_from_postgres_text_array(
             str,
             |str| Ok(Some(str.to_owned())),
@@ -159,6 +168,99 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
         ),
         _ => Ok(Cell::String(str.to_owned())),
     }
+}
+
+/// Deepest container nesting [`serde_json`] decodes.
+///
+/// serde_json stops with a recursion error at 128 nested arrays or objects.
+/// Postgres accepts deeper `json` and `jsonb` values. Same limit as upstream
+/// etl's `MAX_JSON_NESTING_DEPTH` (supabase/etl#1245).
+const MAX_JSON_NESTING_DEPTH: usize = 127;
+
+/// Returns whether JSON `bytes` nest arrays and objects more than `limit`
+/// levels deep.
+///
+/// Brackets inside strings do not count. Every structural JSON byte is ASCII
+/// and UTF-8 continuation bytes never are, so scanning bytes is exact. Taken
+/// from upstream etl (supabase/etl#1245).
+fn json_nesting_exceeds(bytes: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Parses a Postgres `json` or `jsonb` scalar.
+///
+/// A value nested deeper than serde_json decodes keeps its Postgres text
+/// output in [`Cell::String`]: Postgres accepted it, DuckDB's `JSON` type
+/// stores it unchanged, and decoding it into [`serde_json::Value`] would need
+/// unbounded recursion. Any other serde_json rejection (for example a lone
+/// `\ud800` surrogate escape that `json`, unlike `jsonb`, accepts) stays an
+/// error because DuckDB's `JSON` type rejects the same text.
+fn parse_json_cell(str: &str) -> EtlResult<Cell> {
+    match serde_json::from_str(str) {
+        Ok(value) => Ok(Cell::Json(value)),
+        Err(_) if json_nesting_exceeds(str.as_bytes(), MAX_JSON_NESTING_DEPTH) => {
+            Ok(Cell::String(str.to_owned()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Converts the Postgres text output of one column value to a [`Cell`].
+///
+/// Adds the column-level rules [`parse_cell_from_postgres_text`] cannot see
+/// from the type alone. A `numeric(p, s)` column whose precision DuckDB's
+/// `DECIMAL(p, s)` supports (precision 1 to 38, scale 0 to precision; the
+/// DuckLake destination maps exactly these columns to `DECIMAL`) cannot hold
+/// `NaN`, which Postgres stores in such a column. Every other fixed-precision
+/// decimal type ETL writes to (BigQuery `NUMERIC`, ClickHouse `Decimal`,
+/// Snowflake `NUMBER`) lacks `NaN` as well. The value is reported as a
+/// conversion error so the table stops on its own instead of the destination
+/// write failing the whole pipeline.
+pub(crate) fn parse_cell_for_column(column_schema: &ColumnSchema, str: &str) -> EtlResult<Cell> {
+    let cell = parse_cell_from_postgres_text(&column_schema.typ, str)?;
+    if matches!(cell, Cell::Numeric(PgNumeric::NaN))
+        && numeric_modifiers(column_schema.modifier)
+            .is_some_and(|NumericModifiers { p, s }| (1..=38).contains(&p) && (0..=p).contains(&s))
+    {
+        bail!(
+            ErrorKind::ConversionError,
+            "Numeric NaN cannot be stored in a fixed-precision decimal column",
+            format!(
+                "Postgres stores NaN in numeric(p, s); DuckDB DECIMAL has no NaN (column modifier \
+                 {})",
+                column_schema.modifier
+            )
+        );
+    }
+
+    Ok(cell)
 }
 
 /// Strips the explicit dimensions prefix from an array literal, if present.
@@ -234,7 +336,25 @@ fn strip_array_dimensions_prefix(input: &str) -> EtlResult<&str> {
 /// quotes, and distinguishes between null values and the string "null".
 /// Multidimensional values are rejected because [`ArrayCell`] is
 /// one-dimensional.
-fn parse_cell_from_postgres_text_array<P, M, T>(str: &str, mut parse: P, m: M) -> EtlResult<Cell>
+fn parse_cell_from_postgres_text_array<P, M, T>(str: &str, parse: P, m: M) -> EtlResult<Cell>
+where
+    P: FnMut(&str) -> EtlResult<Option<T>>,
+    M: FnOnce(Vec<Option<T>>) -> ArrayCell,
+{
+    parse_cell_from_postgres_text_array_with_delimiter(str, ',', parse, m)
+}
+
+/// Parses Postgres array literal syntax whose elements are separated by
+/// `delimiter`.
+///
+/// Postgres separates array elements with the element type's
+/// `pg_type.typdelim`, which is `,` for every built-in type except `box`.
+fn parse_cell_from_postgres_text_array_with_delimiter<P, M, T>(
+    str: &str,
+    delimiter: char,
+    mut parse: P,
+    m: M,
+) -> EtlResult<Cell>
 where
     P: FnMut(&str) -> EtlResult<Option<T>>,
     M: FnOnce(Vec<Option<T>>) -> ArrayCell,
@@ -282,7 +402,7 @@ where
                             "Multidimensional array input is not supported"
                         );
                     }
-                    ',' if !in_quotes => {
+                    c if c == delimiter && !in_quotes => {
                         break;
                     }
                     c => {
@@ -329,6 +449,107 @@ mod tests {
     };
 
     use super::*;
+    use crate::data::{Date, PgTime, Timestamp};
+
+    /// Builds a column schema for the column-level decode rules.
+    fn column(typ: Type, modifier: i32) -> ColumnSchema {
+        ColumnSchema::new("value".to_owned(), typ, modifier, 1, true)
+    }
+
+    /// Postgres text output of values every column of that type accepts must
+    /// decode without loss. Expected outputs were produced by PostgreSQL 18
+    /// with the replication session settings.
+    #[test]
+    fn postgres_special_values_decode() {
+        for (typ, text) in [(Type::FLOAT4, "NaN"), (Type::FLOAT8, "NaN")] {
+            match parse_cell_for_column(&column(typ, -1), text).unwrap() {
+                Cell::F32(value) => assert!(value.is_nan()),
+                Cell::F64(value) => assert!(value.is_nan()),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse_cell_for_column(&column(Type::FLOAT4, -1), "-Infinity").unwrap(),
+            Cell::F32(f32::NEG_INFINITY)
+        );
+        assert_eq!(
+            parse_cell_for_column(&column(Type::FLOAT8, -1), "Infinity").unwrap(),
+            Cell::F64(f64::INFINITY)
+        );
+        for (text, expected) in [
+            ("NaN", PgNumeric::NaN),
+            ("Infinity", PgNumeric::PositiveInfinity),
+            ("-Infinity", PgNumeric::NegativeInfinity),
+        ] {
+            assert_eq!(
+                parse_cell_for_column(&column(Type::NUMERIC, -1), text).unwrap(),
+                Cell::Numeric(expected)
+            );
+        }
+        // numeric(50, 2) is stored as text in DuckLake, so NaN stays a value.
+        let wide = ((50 << 16) | 2) + 4;
+        assert_eq!(
+            parse_cell_for_column(&column(Type::NUMERIC, wide), "NaN").unwrap(),
+            Cell::Numeric(PgNumeric::NaN)
+        );
+        // `json` keeps its input text verbatim: numbers beyond f64 and
+        // duplicate keys both reach the codec.
+        let Cell::Json(value) = parse_cell_for_column(&column(Type::JSON, -1), "1e400").unwrap()
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(value.to_string(), "1e+400");
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::JSON, -1), r#"{"a":1,"a":2}"#).unwrap(),
+            Cell::Json(_)
+        ));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::TIMETZ, -1), "12:00:00+05:30:15").unwrap(),
+            Cell::TimeTz(_)
+        ));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::TIMETZ, -1), "24:00:00-15:59").unwrap(),
+            Cell::TimeTz(_)
+        ));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::DATE, -1), "4713-01-01 BC").unwrap(),
+            Cell::Date(Date::Value(_))
+        ));
+    }
+
+    #[test]
+    fn json_nested_past_serde_limit_keeps_postgres_text() {
+        for typ in [Type::JSON, Type::JSONB] {
+            let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+            assert_eq!(parse_cell_for_column(&column(typ, -1), &deep).unwrap(), Cell::String(deep));
+        }
+        let at_limit =
+            format!("{}{}", "[".repeat(MAX_JSON_NESTING_DEPTH), "]".repeat(MAX_JSON_NESTING_DEPTH));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::JSON, -1), &at_limit).unwrap(),
+            Cell::Json(_)
+        ));
+    }
+
+    /// Values PostgreSQL accepts that DuckDB cannot store in the column the
+    /// DuckLake destination creates, or that the value model cannot hold. They
+    /// must fail to decode; the row decoders report them as conversion errors
+    /// so only their table stops.
+    #[test]
+    fn values_without_a_destination_representation_are_conversion_errors() {
+        let decimal = ((10 << 16) | 2) + 4;
+        for (column, text) in [
+            (column(Type::NUMERIC, decimal), "NaN"),
+            // `json`, unlike `jsonb`, accepts a lone surrogate; DuckDB JSON
+            // rejects it ("no low surrogate in string").
+            (column(Type::JSON, -1), r#""\ud800""#),
+            (column(Type::INT4_ARRAY, -1), "{{1,2},{3,4}}"),
+            (column(Type::DATE, -1), "262144-01-01"),
+            (column(Type::TIMESTAMP, -1), "294276-12-31 23:59:59"),
+        ] {
+            assert!(parse_cell_for_column(&column, text).is_err(), "{} {text}", column.typ);
+        }
+    }
 
     #[test]
     fn parse_text_array_quoted_null_as_string() {
@@ -673,7 +894,7 @@ mod tests {
     #[test]
     fn try_from_str_dates() {
         let cell = parse_cell_from_postgres_text(&Type::DATE, "2023-12-25").unwrap();
-        if let Cell::Date(date) = cell {
+        if let Cell::Date(Date::Value(date)) = cell {
             assert_eq!(date.year(), 2023);
             assert_eq!(date.month(), 12);
             assert_eq!(date.day(), 25);
@@ -687,7 +908,7 @@ mod tests {
     #[test]
     fn try_from_str_time() {
         let cell = parse_cell_from_postgres_text(&Type::TIME, "14:30:45.123").unwrap();
-        if let Cell::Time(time) = cell {
+        if let Cell::Time(PgTime::Value(time)) = cell {
             assert_eq!(time.hour(), 14);
             assert_eq!(time.minute(), 30);
             assert_eq!(time.second(), 45);
@@ -721,7 +942,7 @@ mod tests {
     fn try_from_str_timestamp() {
         let cell =
             parse_cell_from_postgres_text(&Type::TIMESTAMP, "2023-12-25 14:30:45.123").unwrap();
-        if let Cell::Timestamp(ts) = cell {
+        if let Cell::Timestamp(Timestamp::Value(ts)) = cell {
             assert_eq!(ts.date().year(), 2023);
             assert_eq!(ts.time().hour(), 14);
         } else {
@@ -734,7 +955,7 @@ mod tests {
         let cell =
             parse_cell_from_postgres_text(&Type::TIMESTAMPTZ, "2023-12-25 14:30:45.123+00:00")
                 .unwrap();
-        if let Cell::TimestampTz(ts) = cell {
+        if let Cell::TimestampTz(Timestamp::Value(ts)) = cell {
             assert_eq!(ts.year(), 2023);
         } else {
             panic!("Expected TimeStampTz cell");
@@ -756,16 +977,18 @@ mod tests {
             parse_cell_from_postgres_text(&Type::DATE_ARRAY, "{2023-12-25,NULL,2024-02-29}")
                 .unwrap(),
             Cell::Array(ArrayCell::Date(vec![
-                Some("2023-12-25".parse().unwrap()),
+                Some(Date::Value("2023-12-25".parse().unwrap())),
                 None,
-                Some("2024-02-29".parse().unwrap()),
+                Some(Date::Value("2024-02-29".parse().unwrap())),
             ]))
         );
 
         assert_eq!(
             parse_cell_from_postgres_text(&Type::TIME_ARRAY, r#"{"14:30:45.123",NULL}"#).unwrap(),
             Cell::Array(ArrayCell::Time(vec![
-                Some(NaiveTime::parse_from_str("14:30:45.123", TIME_FORMAT).unwrap()),
+                Some(PgTime::Value(
+                    NaiveTime::parse_from_str("14:30:45.123", TIME_FORMAT).unwrap()
+                )),
                 None,
             ]))
         );
@@ -777,10 +1000,10 @@ mod tests {
             )
             .unwrap(),
             Cell::Array(ArrayCell::Timestamp(vec![
-                Some(
+                Some(Timestamp::Value(
                     NaiveDateTime::parse_from_str("2023-12-25 14:30:45.123", TIMESTAMP_FORMAT,)
-                        .unwrap(),
-                ),
+                        .unwrap()
+                )),
                 None,
             ]))
         );
@@ -915,6 +1138,21 @@ mod tests {
                 Some("127.0.0.1".to_owned()),
                 None,
                 Some("192.168.0.1".to_owned()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parse_box_array_splits_on_semicolon_delimiter() {
+        let cell =
+            parse_cell_from_postgres_text(&Type::BOX_ARRAY, "{(1,1),(0,0);NULL;(3,3),(2,2)}")
+                .unwrap();
+        assert_eq!(
+            cell,
+            Cell::Array(ArrayCell::String(vec![
+                Some("(1,1),(0,0)".to_owned()),
+                None,
+                Some("(3,3),(2,2)".to_owned()),
             ]))
         );
     }

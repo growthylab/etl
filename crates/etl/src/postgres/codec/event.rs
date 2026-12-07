@@ -14,7 +14,7 @@ use crate::{
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     event::{BeginEvent, CommitEvent, DeleteEvent, InsertEvent, TruncateEvent, UpdateEvent},
-    postgres::codec::text::parse_cell_from_postgres_text,
+    postgres::codec::text::parse_cell_for_column,
     schema::{
         ColumnSchema, IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId,
         TableName, TableSchema, Type,
@@ -1009,14 +1009,13 @@ fn convert_tuple_data_to_cell(
         }
         protocol::TupleData::Text(bytes) => {
             let str = str::from_utf8(&bytes[..])?;
-            parse_cell_from_postgres_text(&column_schema.typ, str)
-                .map(ConvertedTupleCell::Present)
-                .map_err(|err| {
+            parse_cell_for_column(column_schema, str).map(ConvertedTupleCell::Present).map_err(
+                |err| {
                     // Keep the column identity on the error chain: a bare
                     // "Datetime parsing failed" does not tell the operator which
-                    // table column produced an unrepresentable value.
+                    // table column produced the value.
                     etl_error!(
-                        ErrorKind::RowValueConversionError,
+                        ErrorKind::ConversionError,
                         "Row value conversion failed",
                         format!(
                             "Column '{}' at position {} with source type {} could not be decoded",
@@ -1026,7 +1025,8 @@ fn convert_tuple_data_to_cell(
                         ),
                         source: err
                     )
-                })
+                },
+            )
         }
         protocol::TupleData::Binary(_) => {
             bail!(ErrorKind::ConversionError, "Binary format not supported in tuple data");
@@ -1541,33 +1541,22 @@ mod tests {
     }
 
     #[test]
-    fn convert_tuple_to_row_marks_an_unrepresentable_value_as_a_row_value_error() {
+    fn convert_tuple_to_row_names_the_column_of_an_undecodable_value() {
         let column_schemas = [
             ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("happened_at".to_owned(), Type::TIMESTAMPTZ, -1, 2, false),
+            ColumnSchema::new("tags".to_owned(), Type::INT4_ARRAY, -1, 2, true),
         ];
-        let tuple_data =
-            [TupleData::Text(b"1".to_vec().into()), TupleData::Text(b"infinity".to_vec().into())];
-
-        let err = convert_tuple_to_row(column_schemas.iter(), &tuple_data).unwrap_err();
-
-        assert_eq!(err.kind(), ErrorKind::RowValueConversionError);
-        assert_eq!(err.description(), Some("Row value conversion failed"));
-        let detail = err.detail().expect("the failing column must be in the error detail");
-        assert!(detail.contains("'happened_at'"), "detail: {detail}");
-    }
-
-    #[test]
-    fn convert_tuple_to_row_keeps_a_shape_mismatch_fatal() {
-        let column_schemas =
-            [ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1)];
-        let tuple_data =
-            [TupleData::Text(b"1".to_vec().into()), TupleData::Text(b"2".to_vec().into())];
+        let tuple_data = [
+            TupleData::Text(b"1".to_vec().into()),
+            TupleData::Text(b"{{1,2},{3,4}}".to_vec().into()),
+        ];
 
         let err = convert_tuple_to_row(column_schemas.iter(), &tuple_data).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::ConversionError);
-        assert_eq!(err.description(), Some("Tuple data field count does not match schema"));
+        assert_eq!(err.description(), Some("Row value conversion failed"));
+        let detail = err.detail().expect("the failing column must be in the error detail");
+        assert!(detail.contains("'tags'"), "detail: {detail}");
     }
 
     #[test]

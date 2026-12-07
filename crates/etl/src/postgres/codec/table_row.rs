@@ -7,7 +7,7 @@ use crate::{
     data::{Cell, TableRow},
     error::{ErrorKind, EtlResult},
     etl_error,
-    postgres::codec::text::parse_cell_from_postgres_text,
+    postgres::codec::text::parse_cell_for_column,
     schema::ColumnSchema,
 };
 
@@ -207,7 +207,7 @@ fn parse_table_row_from_postgres_copy_str(
             // Convert non-null field value to the appropriate Cell type based on the
             // column's Postgres type, covering all supported data types (integers,
             // floats, strings, booleans, etc.).
-            match parse_cell_from_postgres_text(&column_schema.typ, field_value) {
+            match parse_cell_for_column(column_schema, field_value) {
                 Ok(value) => value,
                 Err(e) => {
                     error!(
@@ -218,7 +218,7 @@ fn parse_table_row_from_postgres_copy_str(
                     );
 
                     return Err(etl_error!(
-                        ErrorKind::RowValueConversionError,
+                        ErrorKind::ConversionError,
                         "Row value conversion failed",
                         format!(
                             "Column '{}' at position {} with source type {} could not be decoded",
@@ -320,15 +320,15 @@ mod tests {
     }
 
     #[test]
-    fn unrepresentable_value_is_a_row_value_error() {
-        let column_schemas = create_single_column_schema("happened_at", Type::TIMESTAMPTZ);
+    fn undecodable_value_is_a_conversion_error_naming_the_column() {
+        let column_schemas = create_single_column_schema("tags", Type::INT4_ARRAY);
 
-        let err =
-            parse_table_row_from_postgres_copy_bytes(b"infinity\n", &column_schemas).unwrap_err();
+        let err = parse_table_row_from_postgres_copy_bytes(b"{{1,2},{3,4}}\n", &column_schemas)
+            .unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::RowValueConversionError);
+        assert_eq!(err.kind(), ErrorKind::ConversionError);
         let detail = err.detail().expect("the failing column must be in the error detail");
-        assert!(detail.contains("'happened_at'"), "detail: {detail}");
+        assert!(detail.contains("'tags'"), "detail: {detail}");
     }
 
     #[test]
