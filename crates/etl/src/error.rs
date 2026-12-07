@@ -125,7 +125,17 @@ pub enum ErrorKind {
 
     // Data & Transformation Errors
     /// A value could not be converted between source and destination formats.
+    ///
+    /// This also covers row *shape* mismatches (tuple width against the schema
+    /// snapshot), which indicate schema drift and must still fail the worker.
     ConversionError,
+    /// A single source row value could not be decoded into the destination
+    /// representation.
+    ///
+    /// Unlike [`Self::ConversionError`], this is scoped to one row value (for
+    /// example `timestamptz 'infinity'`), so the row can be skipped without
+    /// hiding a schema or protocol problem.
+    RowValueConversionError,
     /// Source or destination data was invalid.
     InvalidData,
     /// Configuration or data validation failed.

@@ -2877,14 +2877,14 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
 /// not stop replication for every table in the pipeline.
 ///
 /// `timestamptz 'infinity'` is valid PostgreSQL; chrono has no value for it, so
-/// decoding used to return `ConversionError` and fail the apply worker. The row
-/// is now skipped and recorded, and both the table copy and the CDC path keep
-/// flowing.
+/// decoding used to fail the apply worker. The row is now skipped and recorded,
+/// and both the table copy and the CDC path keep flowing. A row *shape*
+/// mismatch is still fatal; the codec unit tests pin that distinction.
 #[tokio::test(flavor = "multi_thread")]
 async fn pipeline_skips_rows_with_an_unrepresentable_timestamp() {
     init_test_tracing();
 
-    let mut database = spawn_source_database().await;
+    let database = spawn_source_database().await;
     let table_name = test_table_name("unrepresentable_timestamp");
     let quoted_table_name = table_name.as_quoted_identifier();
     let table_id = database

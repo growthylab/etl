@@ -218,7 +218,7 @@ fn parse_table_row_from_postgres_copy_str(
                     );
 
                     return Err(etl_error!(
-                        ErrorKind::ConversionError,
+                        ErrorKind::RowValueConversionError,
                         "Row value conversion failed",
                         format!(
                             "Column '{}' at position {} with source type {} could not be decoded",
@@ -317,6 +317,18 @@ mod tests {
         assert_eq!(result.values()[0], Cell::I32(456));
         assert_eq!(result.values()[1], Cell::Null);
         assert_eq!(result.values()[2], Cell::Bool(false));
+    }
+
+    #[test]
+    fn unrepresentable_value_is_a_row_value_error() {
+        let column_schemas = create_single_column_schema("happened_at", Type::TIMESTAMPTZ);
+
+        let err =
+            parse_table_row_from_postgres_copy_bytes(b"infinity\n", &column_schemas).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::RowValueConversionError);
+        let detail = err.detail().expect("the failing column must be in the error detail");
+        assert!(detail.contains("'happened_at'"), "detail: {detail}");
     }
 
     #[test]

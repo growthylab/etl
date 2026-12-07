@@ -3420,7 +3420,7 @@ where
         tx_ordinal: u64,
         error: &EtlError,
     ) -> bool {
-        if error.kind() != ErrorKind::ConversionError {
+        if error.kind() != ErrorKind::RowValueConversionError {
             return false;
         }
 

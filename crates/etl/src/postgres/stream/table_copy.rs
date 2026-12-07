@@ -103,7 +103,7 @@ impl Stream for TableCopyStream {
                         this.column_schemas.as_slice(),
                     ) {
                         Ok(row) => return Poll::Ready(Some(Ok(TableCopyRow { row, metadata }))),
-                        Err(err) if err.kind() == ErrorKind::ConversionError => {
+                        Err(err) if err.kind() == ErrorKind::RowValueConversionError => {
                             // A row the destination cannot represent must not fail
                             // the whole table copy and pipeline. Skip it, keep the
                             // table and error chain on the log, and expose the gap
