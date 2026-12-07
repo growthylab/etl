@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::Duration as ChronoDuration;
 use etl_config::shared::PipelineConfig;
 use futures::StreamExt;
 use metrics::{counter, gauge, histogram};
@@ -55,8 +56,8 @@ use crate::{
         ETL_DDL_SCHEMA_CHANGE_COLUMNS, ETL_DDL_SCHEMA_CHANGES_TOTAL,
         ETL_DESTINATION_BATCH_WRITE_DURATION_SECONDS, ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
         ETL_DESTINATION_DURABILITY_WAIT_DURATION_SECONDS, ETL_EVENTS_PROCESSED_TOTAL,
-        ETL_EVENTS_RECEIVED_TOTAL, ETL_REPLICATION_MESSAGES_TOTAL,
-        ETL_ROW_CONVERSION_SKIPPED_TOTAL, ETL_SCHEMA_CLEANUP_ERRORS_TOTAL,
+        ETL_EVENTS_RECEIVED_TOTAL, ETL_REPLICATION_MESSAGES_TOTAL, ETL_SCHEMA_CLEANUP_ERRORS_TOTAL,
+        ETL_WORKER_ERRORS_TOTAL, ERROR_TYPE_LABEL,
         ETL_SCHEMA_CLEANUP_PRUNED_VERSIONS_TOTAL, ETL_SCHEMA_CLEANUP_TABLES_TOTAL,
         ETL_SCHEMA_CLEANUPS_TOTAL, ETL_TRANSACTION_SIZE, ETL_TRANSACTIONS_TOTAL, OUTCOME_LABEL,
         REPLICATION_PATH_LABEL, WORKER_TYPE_LABEL, WRITE_STATUS_LABEL,
@@ -77,7 +78,7 @@ use crate::{
     },
     replication::{
         PreviousRelationMasks, TableDecodingState, WorkerType,
-        state::{TableState, TableStateType},
+        state::{TableError, TableRetryPolicy, TableState, TableStateType},
     },
     runtime::{
         BatchMemoryGovernor, MemoryMonitor, MemoryMonitorSubscription, TableSyncWorker,
@@ -86,6 +87,7 @@ use crate::{
             MemoryBackpressureStream, ShutdownResult, ShutdownRx, apply_worker_apply_stream_id,
             table_sync_worker_apply_stream_id,
         },
+        RetryDirective, build_error_handling_policy,
     },
     schema::{
         IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId, TableName,
@@ -3259,18 +3261,17 @@ where
             message,
         ) {
             Ok(event) => event,
-            Err(err)
-                if self.skip_undecodable_row(
-                    table_id,
-                    &table_name,
-                    remote_final_lsn,
-                    tx_ordinal,
-                    &err,
-                ) =>
-            {
-                return Ok(HandleMessageResult::no_event());
+            Err(err) => {
+                return self
+                    .stop_table_on_decode_error(
+                        table_id,
+                        &table_name,
+                        remote_final_lsn,
+                        tx_ordinal,
+                        err,
+                    )
+                    .await;
             }
-            Err(err) => return Err(err),
         };
 
         Ok(HandleMessageResult::return_row_event(
@@ -3320,18 +3321,17 @@ where
             message,
         ) {
             Ok(event) => event,
-            Err(err)
-                if self.skip_undecodable_row(
-                    table_id,
-                    &table_name,
-                    remote_final_lsn,
-                    tx_ordinal,
-                    &err,
-                ) =>
-            {
-                return Ok(HandleMessageResult::no_event());
+            Err(err) => {
+                return self
+                    .stop_table_on_decode_error(
+                        table_id,
+                        &table_name,
+                        remote_final_lsn,
+                        tx_ordinal,
+                        err,
+                    )
+                    .await;
             }
-            Err(err) => return Err(err),
         };
 
         Ok(HandleMessageResult::return_row_event(
@@ -3381,18 +3381,17 @@ where
             message,
         ) {
             Ok(event) => event,
-            Err(err)
-                if self.skip_undecodable_row(
-                    table_id,
-                    &table_name,
-                    remote_final_lsn,
-                    tx_ordinal,
-                    &err,
-                ) =>
-            {
-                return Ok(HandleMessageResult::no_event());
+            Err(err) => {
+                return self
+                    .stop_table_on_decode_error(
+                        table_id,
+                        &table_name,
+                        remote_final_lsn,
+                        tx_ordinal,
+                        err,
+                    )
+                    .await;
             }
-            Err(err) => return Err(err),
         };
 
         Ok(HandleMessageResult::return_row_event(
@@ -3402,45 +3401,49 @@ where
         ))
     }
 
-    /// Returns whether a row-level decode failure should be skipped instead of
-    /// failing the whole pipeline.
+    /// Stops replicating only the table whose change could not be decoded.
     ///
-    /// PostgreSQL accepts source values that the destination representation
-    /// cannot hold (for example `timestamptz 'infinity'`, which chrono cannot
-    /// parse). Treating one such row as fatal stops every table in the pipeline
-    /// until an operator intervenes, so the row is skipped and recorded
-    /// instead: the structured log carries the table, commit position and
-    /// the column details in the error chain, and the counter exposes the
-    /// data gap.
-    fn skip_undecodable_row(
+    /// PostgreSQL publishes only values it accepted, so a decode failure is a
+    /// value this codec cannot represent or a row shape that does not match
+    /// the table's schema snapshot. Failing the worker would stop every table
+    /// in the pipeline and retry the same WAL record forever. The apply worker
+    /// instead moves just this table to [`TableState::Errored`] with the same
+    /// [`TableError`] policy the table-sync worker uses, skips the table's
+    /// later changes like any errored table, and keeps applying every other
+    /// table. Recovery is the existing table retry, which copies the table
+    /// again.
+    ///
+    /// A table-sync worker returns the error: its own error handling already
+    /// moves only its table to [`TableState::Errored`]. Errors other than
+    /// conversion and invalid-data errors also keep failing the worker.
+    async fn stop_table_on_decode_error(
         &self,
         table_id: TableId,
         table_name: &TableName,
         commit_lsn: PgLsn,
         tx_ordinal: u64,
-        error: &EtlError,
-    ) -> bool {
-        if error.kind() != ErrorKind::RowValueConversionError {
-            return false;
+        err: EtlError,
+    ) -> EtlResult<HandleMessageResult> {
+        let WorkerContext::Apply(ctx) = &self.worker_context else {
+            return Err(err);
+        };
+        if !matches!(err.kind(), ErrorKind::ConversionError | ErrorKind::InvalidData) {
+            return Err(err);
         }
 
-        error!(
-            event_type = "replicator_row_conversion_skipped",
-            pipeline_id = self.config.id,
-            table_id = table_id.0,
-            %table_name,
-            %commit_lsn,
-            tx_ordinal,
-            error = %error,
-            "skipping a row that could not be converted"
+        let err = etl_error!(
+            ErrorKind::ConversionError,
+            "Table change conversion failed",
+            format!(
+                "Change to table {table_name} (id {}) at commit LSN {commit_lsn}, transaction \
+                 ordinal {tx_ordinal}, could not be decoded",
+                table_id.0
+            ),
+            source: err
         );
-        counter!(
-            ETL_ROW_CONVERSION_SKIPPED_TOTAL,
-            WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
-        )
-        .increment(1);
+        apply_worker::mark_table_errored(ctx, table_id, err).await?;
 
-        true
+        Ok(HandleMessageResult::no_event())
     }
 
     /// Handles Postgres TRUNCATE messages.
@@ -3793,6 +3796,58 @@ mod apply_worker {
                 "cleared apply decoding state before starting table sync worker",
             );
         }
+    }
+
+    /// Moves one table to [`TableState::Errored`] after the apply worker
+    /// failed to decode one of its changes.
+    ///
+    /// Uses the same classifier, retry timing and metric as the table-sync
+    /// worker's error handling, and stores the state through the table's
+    /// active worker state when one exists so the pool and the store agree.
+    pub(super) async fn mark_table_errored<S, D>(
+        ctx: &ApplyWorkerContext<S, D>,
+        table_id: TableId,
+        err: EtlError,
+    ) -> EtlResult<()>
+    where
+        S: SharedStateStore,
+    {
+        let policy = build_error_handling_policy(&err);
+        let retry_policy = match policy.retry_directive() {
+            RetryDirective::Timed => TableRetryPolicy::retry_in(ChronoDuration::milliseconds(
+                ctx.config.table_error_retry_delay_ms as i64,
+            )),
+            RetryDirective::Manual => TableRetryPolicy::ManualRetry,
+            RetryDirective::NoRetry => TableRetryPolicy::NoRetry,
+        };
+        let error_type = match retry_policy {
+            TableRetryPolicy::TimedRetry { .. } => "timed",
+            TableRetryPolicy::ManualRetry => "manual",
+            TableRetryPolicy::NoRetry => "no_retry",
+        };
+        let table_error = TableError::from_error_policy(&err, &policy, retry_policy);
+
+        error!(
+            worker_type = %WorkerType::Apply,
+            table_id = table_id.0,
+            error = %err,
+            "apply worker could not decode a table change; the table stopped replicating"
+        );
+        counter!(
+            ETL_WORKER_ERRORS_TOTAL,
+            WORKER_TYPE_LABEL => WorkerType::Apply.as_str(),
+            ERROR_TYPE_LABEL => error_type,
+        )
+        .increment(1);
+
+        if let Some(active_worker_state) = ctx.pool.get_active_worker_state(table_id).await {
+            let mut inner = active_worker_state.lock().await;
+            inner.set_and_store(table_error.into(), &ctx.store).await?;
+        } else {
+            ctx.store.update_table_state(table_id, table_error.into()).await?;
+        }
+
+        Ok(())
     }
 
     /// Determines whether changes should be applied for a given table.
