@@ -971,7 +971,7 @@ enum ConvertedTupleCell {
 /// `old_value` is used only to resolve `UnchangedToast` values while decoding
 /// update new-tuples.
 fn convert_tuple_data_to_cell(
-    _index: usize,
+    index: usize,
     column_schema: &ColumnSchema,
     tuple_data: &protocol::TupleData,
     old_value: Option<&Cell>,
@@ -1009,7 +1009,24 @@ fn convert_tuple_data_to_cell(
         }
         protocol::TupleData::Text(bytes) => {
             let str = str::from_utf8(&bytes[..])?;
-            parse_cell_from_postgres_text(&column_schema.typ, str).map(ConvertedTupleCell::Present)
+            parse_cell_from_postgres_text(&column_schema.typ, str)
+                .map(ConvertedTupleCell::Present)
+                .map_err(|err| {
+                    // Keep the column identity on the error chain: a bare
+                    // "Datetime parsing failed" does not tell the operator which
+                    // table column produced an unrepresentable value.
+                    etl_error!(
+                        ErrorKind::ConversionError,
+                        "Row value conversion failed",
+                        format!(
+                            "Column '{}' at position {} with source type {:?} could not be decoded",
+                            column_schema.name,
+                            index + 1,
+                            column_schema.typ
+                        ),
+                        source: err
+                    )
+                })
         }
         protocol::TupleData::Binary(_) => {
             bail!(ErrorKind::ConversionError, "Binary format not supported in tuple data");

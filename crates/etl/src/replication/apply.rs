@@ -55,7 +55,8 @@ use crate::{
         ETL_DDL_SCHEMA_CHANGE_COLUMNS, ETL_DDL_SCHEMA_CHANGES_TOTAL,
         ETL_DESTINATION_BATCH_WRITE_DURATION_SECONDS, ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
         ETL_DESTINATION_DURABILITY_WAIT_DURATION_SECONDS, ETL_EVENTS_PROCESSED_TOTAL,
-        ETL_EVENTS_RECEIVED_TOTAL, ETL_REPLICATION_MESSAGES_TOTAL, ETL_SCHEMA_CLEANUP_ERRORS_TOTAL,
+        ETL_EVENTS_RECEIVED_TOTAL, ETL_REPLICATION_MESSAGES_TOTAL,
+        ETL_ROW_CONVERSION_SKIPPED_TOTAL, ETL_SCHEMA_CLEANUP_ERRORS_TOTAL,
         ETL_SCHEMA_CLEANUP_PRUNED_VERSIONS_TOTAL, ETL_SCHEMA_CLEANUP_TABLES_TOTAL,
         ETL_SCHEMA_CLEANUPS_TOTAL, ETL_TRANSACTION_SIZE, ETL_TRANSACTIONS_TOTAL, OUTCOME_LABEL,
         REPLICATION_PATH_LABEL, WORKER_TYPE_LABEL, WRITE_STATUS_LABEL,
@@ -87,7 +88,8 @@ use crate::{
         },
     },
     schema::{
-        IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId, TableSchema,
+        IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId, TableName,
+        TableSchema,
     },
     source_payload_metadata::StreamingPayloadMetadata,
     store::{PipelineStore, SchemaStore, SharedStateStore, StateStore},
@@ -3249,12 +3251,27 @@ where
         }
 
         let resolved = self.get_replicated_table_schema(table_id, remote_final_lsn).await?;
-        let event = parse_event_from_insert_message(
+        let table_name = resolved.replicated_table_schema.name().clone();
+        let event = match parse_event_from_insert_message(
             resolved.replicated_table_schema,
             remote_final_lsn,
             tx_ordinal,
             message,
-        )?;
+        ) {
+            Ok(event) => event,
+            Err(err)
+                if self.skip_undecodable_row(
+                    table_id,
+                    &table_name,
+                    remote_final_lsn,
+                    tx_ordinal,
+                    &err,
+                ) =>
+            {
+                return Ok(HandleMessageResult::no_event());
+            }
+            Err(err) => return Err(err),
+        };
 
         Ok(HandleMessageResult::return_row_event(
             resolved.relation,
@@ -3295,12 +3312,27 @@ where
         }
 
         let resolved = self.get_replicated_table_schema(table_id, remote_final_lsn).await?;
-        let event = parse_event_from_update_message(
+        let table_name = resolved.replicated_table_schema.name().clone();
+        let event = match parse_event_from_update_message(
             resolved.replicated_table_schema,
             remote_final_lsn,
             tx_ordinal,
             message,
-        )?;
+        ) {
+            Ok(event) => event,
+            Err(err)
+                if self.skip_undecodable_row(
+                    table_id,
+                    &table_name,
+                    remote_final_lsn,
+                    tx_ordinal,
+                    &err,
+                ) =>
+            {
+                return Ok(HandleMessageResult::no_event());
+            }
+            Err(err) => return Err(err),
+        };
 
         Ok(HandleMessageResult::return_row_event(
             resolved.relation,
@@ -3341,18 +3373,74 @@ where
         }
 
         let resolved = self.get_replicated_table_schema(table_id, remote_final_lsn).await?;
-        let event = parse_event_from_delete_message(
+        let table_name = resolved.replicated_table_schema.name().clone();
+        let event = match parse_event_from_delete_message(
             resolved.replicated_table_schema,
             remote_final_lsn,
             tx_ordinal,
             message,
-        )?;
+        ) {
+            Ok(event) => event,
+            Err(err)
+                if self.skip_undecodable_row(
+                    table_id,
+                    &table_name,
+                    remote_final_lsn,
+                    tx_ordinal,
+                    &err,
+                ) =>
+            {
+                return Ok(HandleMessageResult::no_event());
+            }
+            Err(err) => return Err(err),
+        };
 
         Ok(HandleMessageResult::return_row_event(
             resolved.relation,
             Event::Delete(event),
             streaming_payload_metadata,
         ))
+    }
+
+    /// Returns whether a row-level decode failure should be skipped instead of
+    /// failing the whole pipeline.
+    ///
+    /// PostgreSQL accepts source values that the destination representation
+    /// cannot hold (for example `timestamptz 'infinity'`, which chrono cannot
+    /// parse). Treating one such row as fatal stops every table in the pipeline
+    /// until an operator intervenes, so the row is skipped and recorded
+    /// instead: the structured log carries the table, commit position and
+    /// the column details in the error chain, and the counter exposes the
+    /// data gap.
+    fn skip_undecodable_row(
+        &self,
+        table_id: TableId,
+        table_name: &TableName,
+        commit_lsn: PgLsn,
+        tx_ordinal: u64,
+        error: &EtlError,
+    ) -> bool {
+        if error.kind() != ErrorKind::ConversionError {
+            return false;
+        }
+
+        error!(
+            event_type = "replicator_row_conversion_skipped",
+            pipeline_id = self.config.id,
+            table_id = table_id.0,
+            %table_name,
+            %commit_lsn,
+            tx_ordinal,
+            error = %error,
+            "skipping a row that could not be converted"
+        );
+        counter!(
+            ETL_ROW_CONVERSION_SKIPPED_TOTAL,
+            WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+        )
+        .increment(1);
+
+        true
     }
 
     /// Handles Postgres TRUNCATE messages.

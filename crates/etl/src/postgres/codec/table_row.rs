@@ -6,6 +6,7 @@ use crate::{
     bail,
     data::{Cell, TableRow},
     error::{ErrorKind, EtlResult},
+    etl_error,
     postgres::codec::text::parse_cell_from_postgres_text,
     schema::ColumnSchema,
 };
@@ -216,7 +217,15 @@ fn parse_table_row_from_postgres_copy_str(
                         "error parsing column from postgres text",
                     );
 
-                    return Err(e);
+                    return Err(etl_error!(
+                        ErrorKind::ConversionError,
+                        "Row value conversion failed",
+                        format!(
+                            "Column '{}' at position {} with source type {} could not be decoded",
+                            column_schema.name, column_index, column_schema.typ
+                        ),
+                        source: e
+                    ));
                 }
             }
         };

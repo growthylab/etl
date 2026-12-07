@@ -5,14 +5,17 @@ use std::{
 };
 
 use futures::Stream;
+use metrics::counter;
 use pin_project_lite::pin_project;
 use tokio_postgres::CopyOutStream;
+use tracing::error;
 
 use crate::{
     data::{SizeHint, TableRow, owned_heap_size_hint},
-    error::EtlResult,
+    error::{ErrorKind, EtlResult},
+    observability::ETL_ROW_CONVERSION_SKIPPED_TOTAL,
     postgres::codec::parse_table_row_from_postgres_copy_bytes,
-    schema::ColumnSchema,
+    schema::{ColumnSchema, TableId, TableName},
     source_payload_metadata::TableCopyPayloadMetadata,
 };
 
@@ -53,6 +56,8 @@ pin_project! {
         #[pin]
         stream: CopyOutStream,
         column_schemas: Vec<ColumnSchema>,
+        table_id: TableId,
+        table_name: TableName,
     }
 }
 
@@ -62,8 +67,13 @@ impl TableCopyStream {
     ///
     /// The column schemas are used to convert the raw Postgres data into
     /// [`TableRow`]s.
-    pub(crate) fn wrap(stream: CopyOutStream, column_schemas: Vec<ColumnSchema>) -> Self {
-        Self { stream, column_schemas }
+    pub(crate) fn wrap(
+        stream: CopyOutStream,
+        column_schemas: Vec<ColumnSchema>,
+        table_id: TableId,
+        table_name: TableName,
+    ) -> Self {
+        Self { stream, column_schemas, table_id, table_name }
     }
 }
 
@@ -77,26 +87,50 @@ impl Stream for TableCopyStream {
     /// data into structured [`TableRow`] objects, with detailed error
     /// reporting for various failure modes.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
+        let mut this = self.project();
 
-        match this.stream.poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            // Row copy received.
-            Poll::Ready(Some(Ok(row))) => {
-                let metadata = TableCopyPayloadMetadata::new(row.len() as u64);
+        loop {
+            match this.stream.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                // Row copy received.
+                Poll::Ready(Some(Ok(row))) => {
+                    let metadata = TableCopyPayloadMetadata::new(row.len() as u64);
 
-                // Conversion step: transform raw bytes into structured TableRow.
-                // This is where most errors occur due to data format or type issues.
-                match parse_table_row_from_postgres_copy_bytes(&row, this.column_schemas.as_slice())
-                {
-                    Ok(row) => Poll::Ready(Some(Ok(TableCopyRow { row, metadata }))),
-                    Err(err) => Poll::Ready(Some(Err(err))),
+                    // Conversion step: transform raw bytes into structured TableRow.
+                    // This is where most errors occur due to data format or type issues.
+                    match parse_table_row_from_postgres_copy_bytes(
+                        &row,
+                        this.column_schemas.as_slice(),
+                    ) {
+                        Ok(row) => return Poll::Ready(Some(Ok(TableCopyRow { row, metadata }))),
+                        Err(err) if err.kind() == ErrorKind::ConversionError => {
+                            // A row the destination cannot represent must not fail
+                            // the whole table copy and pipeline. Skip it, keep the
+                            // table and error chain on the log, and expose the gap
+                            // through the counter.
+                            error!(
+                                event_type = "replicator_row_conversion_skipped",
+                                table_id = this.table_id.0,
+                                table_name = %this.table_name,
+                                error = %err,
+                                "skipping a table copy row that could not be converted"
+                            );
+                            counter!(
+                                ETL_ROW_CONVERSION_SKIPPED_TOTAL,
+                                "worker_type" => "table_sync",
+                            )
+                            .increment(1);
+
+                            continue;
+                        }
+                        Err(err) => return Poll::Ready(Some(Err(err))),
+                    }
                 }
+                // Postgres connection or protocol-level failure.
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
+                // Normal completion, no more rows available.
+                Poll::Ready(None) => return Poll::Ready(None),
             }
-            // Postgres connection or protocol-level failure.
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err.into()))),
-            // Normal completion, no more rows available.
-            Poll::Ready(None) => Poll::Ready(None),
         }
     }
 }
