@@ -657,7 +657,12 @@ where
         )
         .await?;
 
-    let table_copy_stream = TableCopyStream::wrap(copy_stream, replicated_column_schemas);
+    let table_copy_stream = TableCopyStream::wrap(
+        copy_stream,
+        replicated_column_schemas,
+        table_id,
+        replicated_table_schema.name().clone(),
+    );
     let connection_updates_rx = child_replication_transaction.connection_updates_rx();
     // A copy partition waits for destination-result completion before polling
     // the next source batch, so it retains at most one batch at a time.

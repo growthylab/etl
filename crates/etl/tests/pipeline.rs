@@ -2872,3 +2872,91 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     assert_eq!(orders_updates, rows_to_update);
     assert_eq!(orders_deletes, rows_to_delete);
 }
+
+/// A source value PostgreSQL accepts but the destination cannot represent must
+/// not stop replication for every table in the pipeline.
+///
+/// `timestamptz 'infinity'` is valid PostgreSQL; chrono has no value for it, so
+/// decoding used to fail the apply worker. The row is now skipped and recorded,
+/// and both the table copy and the CDC path keep flowing. A row *shape*
+/// mismatch is still fatal; the codec unit tests pin that distinction.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipeline_skips_rows_with_an_unrepresentable_timestamp() {
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let table_name = test_table_name("unrepresentable_timestamp");
+    let quoted_table_name = table_name.as_quoted_identifier();
+    let table_id = database
+        .create_table(table_name.clone(), true, &[("happened_at", "timestamptz not null")])
+        .await
+        .unwrap();
+    let publication_name = "unrepresentable_timestamp_pub";
+    database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
+
+    // The initial table copy meets both a representable and an unrepresentable row.
+    database
+        .run_sql(&format!(
+            "insert into {quoted_table_name} (id, happened_at) values (1, '2026-01-01 \
+             00:00:00+00'), (2, 'infinity')"
+        ))
+        .await
+        .unwrap();
+
+    let store = NotifyingStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let pipeline_id: PipelineId = random();
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id,
+        publication_name.to_owned(),
+        store.clone(),
+        destination.clone(),
+    );
+
+    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+    pipeline.start().await.unwrap();
+    table_sync_complete_notify.notified().await;
+
+    let streamed_insert_notify = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+
+    // The same bad value arrives through the WAL, followed by a healthy row.
+    database
+        .run_sql(&format!(
+            "insert into {quoted_table_name} (id, happened_at) values (3, 'infinity')"
+        ))
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!(
+            "insert into {quoted_table_name} (id, happened_at) values (4, '2026-01-02 \
+             00:00:00+00')"
+        ))
+        .await
+        .unwrap();
+    streamed_insert_notify.notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let table_rows = destination.get_table_rows().await;
+    let copied_rows =
+        table_rows.get(&table_id).expect("table copy must keep its representable row");
+    assert_eq!(copied_rows.len(), 1);
+    assert_eq!(copied_rows[0].values()[0], Cell::I64(1));
+
+    let streamed_rows = destination
+        .get_events()
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Insert(insert) if insert.replicated_table_schema.id() == table_id => {
+                Some(insert.table_row)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(streamed_rows.len(), 1, "the unrepresentable CDC row must be skipped");
+    assert_eq!(streamed_rows[0].values()[0], Cell::I64(4));
+}

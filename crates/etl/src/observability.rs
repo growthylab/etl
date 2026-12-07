@@ -15,6 +15,7 @@ pub(crate) const ETL_TRANSACTIONS_TOTAL: &str = "etl_transactions_total";
 pub(crate) const ETL_TRANSACTION_SIZE: &str = "etl_transaction_size";
 pub(crate) const ETL_TABLE_COPY_DURATION_SECONDS: &str = "etl_table_copy_duration_seconds";
 pub(crate) const ETL_TABLE_COPY_ROWS_TOTAL: &str = "etl_table_copy_rows_total";
+pub(crate) const ETL_ROW_CONVERSION_SKIPPED_TOTAL: &str = "etl_row_conversion_skipped_total";
 pub(crate) const ETL_TABLE_COPY_PLANNED_PARTITIONS: &str = "etl_table_copy_planned_partitions";
 pub(crate) const ETL_TABLE_COPY_EFFECTIVE_PARTITIONS: &str = "etl_table_copy_effective_partitions";
 pub(crate) const ETL_TABLE_COPY_PARTITION_BLOCKS: &str = "etl_table_copy_partition_blocks";
@@ -139,6 +140,13 @@ pub(crate) fn register_metrics() {
             ETL_TABLE_COPY_ROWS_TOTAL,
             Unit::Count,
             "Total rows flushed by completed table copies."
+        );
+
+        describe_counter!(
+            ETL_ROW_CONVERSION_SKIPPED_TOTAL,
+            Unit::Count,
+            "Total rows skipped because a source value could not be decoded into the destination \
+             representation, labeled by worker_type."
         );
 
         describe_histogram!(
