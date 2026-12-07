@@ -14,7 +14,7 @@ use crate::{
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     event::{BeginEvent, CommitEvent, DeleteEvent, InsertEvent, TruncateEvent, UpdateEvent},
-    postgres::codec::text::parse_cell_from_postgres_text,
+    postgres::codec::text::parse_cell_for_column,
     schema::{
         ColumnSchema, IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId,
         TableName, TableSchema, Type,
@@ -1009,7 +1009,7 @@ fn convert_tuple_data_to_cell(
         }
         protocol::TupleData::Text(bytes) => {
             let str = str::from_utf8(&bytes[..])?;
-            parse_cell_from_postgres_text(&column_schema.typ, str)
+            parse_cell_for_column(column_schema, str)
                 .map(ConvertedTupleCell::Present)
                 .map_err(|err| {
                     // Keep the column identity on the error chain: a bare

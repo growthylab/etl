@@ -1,6 +1,10 @@
 use core::str;
 
-use etl_postgres::type_utils::is_array_type;
+use etl_postgres::{
+    numeric::PgNumeric,
+    schema::{NumericModifiers, numeric_modifiers},
+    type_utils::is_array_type,
+};
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
@@ -9,6 +13,7 @@ use crate::{
     data::{ArrayCell, Cell},
     error::{ErrorKind, EtlResult},
     etl_error,
+    schema::ColumnSchema,
     postgres::codec::{
         bool::parse_bool,
         hex,
@@ -132,10 +137,7 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             |str| Ok(Some(Uuid::parse_str(str)?)),
             ArrayCell::Uuid,
         ),
-        Type::JSON | Type::JSONB => {
-            let val = serde_json::from_str(str)?;
-            Ok(Cell::Json(val))
-        }
+        Type::JSON | Type::JSONB => parse_json_cell(str),
         Type::JSON_ARRAY | Type::JSONB_ARRAY => parse_cell_from_postgres_text_array(
             str,
             |str| Ok(Some(serde_json::from_str(str)?)),
@@ -159,6 +161,98 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
         ),
         _ => Ok(Cell::String(str.to_owned())),
     }
+}
+
+/// Deepest container nesting [`serde_json`] decodes.
+///
+/// serde_json stops with a recursion error at 128 nested arrays or objects.
+/// Postgres accepts deeper `json` and `jsonb` values. Same limit as upstream
+/// etl's `MAX_JSON_NESTING_DEPTH` (supabase/etl#1245).
+const MAX_JSON_NESTING_DEPTH: usize = 127;
+
+/// Returns whether JSON `bytes` nest arrays and objects more than `limit`
+/// levels deep.
+///
+/// Brackets inside strings do not count. Every structural JSON byte is ASCII
+/// and UTF-8 continuation bytes never are, so scanning bytes is exact. Taken
+/// from upstream etl (supabase/etl#1245).
+fn json_nesting_exceeds(bytes: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Parses a Postgres `json` or `jsonb` scalar.
+///
+/// A value nested deeper than serde_json decodes keeps its Postgres text
+/// output in [`Cell::String`]: Postgres accepted it, DuckDB's `JSON` type
+/// stores it unchanged, and decoding it into [`serde_json::Value`] would need
+/// unbounded recursion. Any other serde_json rejection (for example a lone
+/// `\ud800` surrogate escape that `json`, unlike `jsonb`, accepts) stays an
+/// error because DuckDB's `JSON` type rejects the same text.
+fn parse_json_cell(str: &str) -> EtlResult<Cell> {
+    match serde_json::from_str(str) {
+        Ok(value) => Ok(Cell::Json(value)),
+        Err(_) if json_nesting_exceeds(str.as_bytes(), MAX_JSON_NESTING_DEPTH) => {
+            Ok(Cell::String(str.to_owned()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Converts the Postgres text output of one column value to a [`Cell`].
+///
+/// Adds the column-level rules [`parse_cell_from_postgres_text`] cannot see
+/// from the type alone. A `numeric(p, s)` column whose precision DuckDB's
+/// `DECIMAL(p, s)` supports (precision 1 to 38, scale 0 to precision; the
+/// DuckLake destination maps exactly these columns to `DECIMAL`) cannot hold
+/// `NaN`, which Postgres stores in such a column. Every other fixed-precision
+/// decimal type ETL writes to (BigQuery `NUMERIC`, ClickHouse `Decimal`,
+/// Snowflake `NUMBER`) lacks `NaN` as well. The value is reported as a
+/// conversion error so the table stops on its own instead of the destination
+/// write failing the whole pipeline.
+pub(crate) fn parse_cell_for_column(column_schema: &ColumnSchema, str: &str) -> EtlResult<Cell> {
+    let cell = parse_cell_from_postgres_text(&column_schema.typ, str)?;
+    if matches!(cell, Cell::Numeric(PgNumeric::NaN))
+        && numeric_modifiers(column_schema.modifier)
+            .is_some_and(|NumericModifiers { p, s }| (1..=38).contains(&p) && (0..=p).contains(&s))
+    {
+        bail!(
+            ErrorKind::ConversionError,
+            "Numeric NaN cannot be stored in a fixed-precision decimal column",
+            format!(
+                "Postgres stores NaN in numeric(p, s); DuckDB DECIMAL has no NaN (column modifier {})",
+                column_schema.modifier
+            )
+        );
+    }
+
+    Ok(cell)
 }
 
 /// Strips the explicit dimensions prefix from an array literal, if present.

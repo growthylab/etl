@@ -7,7 +7,7 @@ use crate::{
     data::{Cell, TableRow},
     error::{ErrorKind, EtlResult},
     etl_error,
-    postgres::codec::text::parse_cell_from_postgres_text,
+    postgres::codec::text::parse_cell_for_column,
     schema::ColumnSchema,
 };
 
@@ -207,7 +207,7 @@ fn parse_table_row_from_postgres_copy_str(
             // Convert non-null field value to the appropriate Cell type based on the
             // column's Postgres type, covering all supported data types (integers,
             // floats, strings, booleans, etc.).
-            match parse_cell_from_postgres_text(&column_schema.typ, field_value) {
+            match parse_cell_for_column(column_schema, field_value) {
                 Ok(value) => value,
                 Err(e) => {
                     error!(
