@@ -2872,3 +2872,105 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     assert_eq!(orders_updates, rows_to_update);
     assert_eq!(orders_deletes, rows_to_delete);
 }
+
+/// A change the codec cannot decode stops only its own table.
+///
+/// `'{{1,2},{3,4}}'` is a valid PostgreSQL `int4[]` value, but the
+/// one-dimensional value model cannot hold it. The apply worker moves just that
+/// table to `Errored` (manual retry, reason naming the table, column and commit
+/// LSN), applies none of its later changes, and keeps replicating the other
+/// table in the same publication.
+#[tokio::test(flavor = "multi_thread")]
+async fn undecodable_change_errors_only_its_table() {
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let broken = test_table_name("undecodable_change");
+    let healthy = test_table_name("decodable_neighbour");
+    let broken_id =
+        database.create_table(broken.clone(), true, &[("tags", "int4[]")]).await.unwrap();
+    let healthy_id =
+        database.create_table(healthy.clone(), true, &[("value", "int4 not null")]).await.unwrap();
+    let publication_name = "undecodable_change_pub";
+    database
+        .create_publication(publication_name, &[broken.clone(), healthy.clone()])
+        .await
+        .unwrap();
+
+    let source = database.client.as_ref().unwrap();
+    let store = NotifyingStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let mut pipeline = create_pipeline(
+        &database.config,
+        random(),
+        publication_name.to_owned(),
+        store.clone(),
+        destination.clone(),
+    );
+    let broken_synced = store.notify_on_table_sync_complete(broken_id).await;
+    let healthy_synced = store.notify_on_table_sync_complete(healthy_id).await;
+    let broken_ready = store.notify_on_table_state_type(broken_id, TableStateType::Ready).await;
+    let healthy_ready = store.notify_on_table_state_type(healthy_id, TableStateType::Ready).await;
+    pipeline.start().await.unwrap();
+    broken_synced.notified().await;
+    healthy_synced.notified().await;
+
+    // A decodable change to each table moves both past SyncDone to Ready, so
+    // the apply worker (not a table-sync worker) owns the broken change
+    // below. The tables start empty, so these changes arrive through CDC.
+    let first_changes = destination
+        .wait_for_events(vec![
+            EventCondition::TableCount(EventType::Insert, broken_id, 1),
+            EventCondition::TableCount(EventType::Insert, healthy_id, 1),
+        ])
+        .await;
+    source
+        .batch_execute(&format!(
+            "insert into {} (tags) values ('{{1}}'); insert into {} (value) values (1)",
+            broken.as_quoted_identifier(),
+            healthy.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+    first_changes.notified().await;
+    broken_ready.notified().await;
+    healthy_ready.notified().await;
+
+    let broken_errored = store.notify_on_table_state_type(broken_id, TableStateType::Errored).await;
+    let later_changes = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, healthy_id, 3)])
+        .await;
+    source
+        .batch_execute(&format!(
+            "begin; insert into {broken} (tags) values ('{{{{1,2}},{{3,4}}}}'); insert into \
+             {healthy} (value) values (2); commit; insert into {broken} (tags) values ('{{5}}'); \
+             insert into {healthy} (value) values (3);",
+            broken = broken.as_quoted_identifier(),
+            healthy = healthy.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+    broken_errored.notified().await;
+    later_changes.notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let Some(TableState::Errored { reason, retry_policy, .. }) =
+        store.get_table_states().await.get(&broken_id).cloned()
+    else {
+        panic!("the broken table must be errored");
+    };
+    assert_eq!(retry_policy, TableRetryPolicy::ManualRetry);
+    assert!(reason.contains("'tags'"), "reason: {reason}");
+    assert!(reason.contains("commit LSN"), "reason: {reason}");
+    assert!(reason.contains(&broken.to_string()), "reason: {reason}");
+
+    let events = destination.get_events().await;
+    let grouped = group_events_by_type_and_table_id(&events);
+    assert_eq!(
+        grouped.get(&(EventType::Insert, broken_id)).map_or(0, Vec::len),
+        1,
+        "no change after the undecodable one may be applied to the errored table"
+    );
+    assert_eq!(grouped.get(&(EventType::Insert, healthy_id)).map_or(0, Vec::len), 3);
+}

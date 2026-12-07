@@ -50,17 +50,17 @@ use crate::{
     etl_error,
     event::{Event, RelationEvent},
     observability::{
-        CDC_REPLICATION_PATH, COMMAND_TAG_LABEL, CONFIRMATION_LABEL,
+        CDC_REPLICATION_PATH, COMMAND_TAG_LABEL, CONFIRMATION_LABEL, ERROR_TYPE_LABEL,
         ETL_APPLY_LOOP_EFFECTIVE_FLUSH_LAG_BYTES, ETL_APPLY_LOOP_END_TO_END_LAG_BYTES,
         ETL_APPLY_LOOP_FLUSH_LAG_BYTES, ETL_APPLY_LOOP_RECEIVED_LAG_BYTES,
         ETL_DDL_SCHEMA_CHANGE_COLUMNS, ETL_DDL_SCHEMA_CHANGES_TOTAL,
         ETL_DESTINATION_BATCH_WRITE_DURATION_SECONDS, ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
         ETL_DESTINATION_DURABILITY_WAIT_DURATION_SECONDS, ETL_EVENTS_PROCESSED_TOTAL,
         ETL_EVENTS_RECEIVED_TOTAL, ETL_REPLICATION_MESSAGES_TOTAL, ETL_SCHEMA_CLEANUP_ERRORS_TOTAL,
-        ETL_WORKER_ERRORS_TOTAL, ERROR_TYPE_LABEL,
         ETL_SCHEMA_CLEANUP_PRUNED_VERSIONS_TOTAL, ETL_SCHEMA_CLEANUP_TABLES_TOTAL,
-        ETL_SCHEMA_CLEANUPS_TOTAL, ETL_TRANSACTION_SIZE, ETL_TRANSACTIONS_TOTAL, OUTCOME_LABEL,
-        REPLICATION_PATH_LABEL, WORKER_TYPE_LABEL, WRITE_STATUS_LABEL,
+        ETL_SCHEMA_CLEANUPS_TOTAL, ETL_TRANSACTION_SIZE, ETL_TRANSACTIONS_TOTAL,
+        ETL_WORKER_ERRORS_TOTAL, OUTCOME_LABEL, REPLICATION_PATH_LABEL, WORKER_TYPE_LABEL,
+        WRITE_STATUS_LABEL,
     },
     pipeline::PipelineId,
     postgres::{
@@ -81,13 +81,12 @@ use crate::{
         state::{TableError, TableRetryPolicy, TableState, TableStateType},
     },
     runtime::{
-        BatchMemoryGovernor, MemoryMonitor, MemoryMonitorSubscription, TableSyncWorker,
-        TableSyncWorkerPool, TableSyncWorkerState,
+        BatchMemoryGovernor, MemoryMonitor, MemoryMonitorSubscription, RetryDirective,
+        TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerState, build_error_handling_policy,
         concurrency::{
             MemoryBackpressureStream, ShutdownResult, ShutdownRx, apply_worker_apply_stream_id,
             table_sync_worker_apply_stream_id,
         },
-        RetryDirective, build_error_handling_policy,
     },
     schema::{
         IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId, TableName,

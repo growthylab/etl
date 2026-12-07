@@ -320,6 +320,18 @@ mod tests {
     }
 
     #[test]
+    fn undecodable_value_is_a_conversion_error_naming_the_column() {
+        let column_schemas = create_single_column_schema("tags", Type::INT4_ARRAY);
+
+        let err = parse_table_row_from_postgres_copy_bytes(b"{{1,2},{3,4}}\n", &column_schemas)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::ConversionError);
+        let detail = err.detail().expect("the failing column must be in the error detail");
+        assert!(detail.contains("'tags'"), "detail: {detail}");
+    }
+
+    #[test]
     fn try_from_empty_strings() {
         let column_schemas = create_test_column_schemas();
         let row_data = b"0\t\tf\n";

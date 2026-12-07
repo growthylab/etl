@@ -13,7 +13,6 @@ use crate::{
     data::{ArrayCell, Cell},
     error::{ErrorKind, EtlResult},
     etl_error,
-    schema::ColumnSchema,
     postgres::codec::{
         bool::parse_bool,
         hex,
@@ -22,6 +21,7 @@ use crate::{
             parse_postgres_timestamptz, parse_postgres_timetz,
         },
     },
+    schema::ColumnSchema,
 };
 
 /// Converts a Postgres text-format string to a typed [`Cell`] value.
@@ -253,7 +253,8 @@ pub(crate) fn parse_cell_for_column(column_schema: &ColumnSchema, str: &str) -> 
             ErrorKind::ConversionError,
             "Numeric NaN cannot be stored in a fixed-precision decimal column",
             format!(
-                "Postgres stores NaN in numeric(p, s); DuckDB DECIMAL has no NaN (column modifier {})",
+                "Postgres stores NaN in numeric(p, s); DuckDB DECIMAL has no NaN (column modifier \
+                 {})",
                 column_schema.modifier
             )
         );
@@ -449,6 +450,106 @@ mod tests {
 
     use super::*;
     use crate::data::{Date, PgTime, Timestamp};
+
+    /// Builds a column schema for the column-level decode rules.
+    fn column(typ: Type, modifier: i32) -> ColumnSchema {
+        ColumnSchema::new("value".to_owned(), typ, modifier, 1, true)
+    }
+
+    /// Postgres text output of values every column of that type accepts must
+    /// decode without loss. Expected outputs were produced by PostgreSQL 18
+    /// with the replication session settings.
+    #[test]
+    fn postgres_special_values_decode() {
+        for (typ, text) in [(Type::FLOAT4, "NaN"), (Type::FLOAT8, "NaN")] {
+            match parse_cell_for_column(&column(typ, -1), text).unwrap() {
+                Cell::F32(value) => assert!(value.is_nan()),
+                Cell::F64(value) => assert!(value.is_nan()),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse_cell_for_column(&column(Type::FLOAT4, -1), "-Infinity").unwrap(),
+            Cell::F32(f32::NEG_INFINITY)
+        );
+        assert_eq!(
+            parse_cell_for_column(&column(Type::FLOAT8, -1), "Infinity").unwrap(),
+            Cell::F64(f64::INFINITY)
+        );
+        for (text, expected) in [
+            ("NaN", PgNumeric::NaN),
+            ("Infinity", PgNumeric::PositiveInfinity),
+            ("-Infinity", PgNumeric::NegativeInfinity),
+        ] {
+            assert_eq!(
+                parse_cell_for_column(&column(Type::NUMERIC, -1), text).unwrap(),
+                Cell::Numeric(expected)
+            );
+        }
+        // numeric(50, 2) is stored as text in DuckLake, so NaN stays a value.
+        let wide = ((50 << 16) | 2) + 4;
+        assert_eq!(
+            parse_cell_for_column(&column(Type::NUMERIC, wide), "NaN").unwrap(),
+            Cell::Numeric(PgNumeric::NaN)
+        );
+        // `json` keeps its input text verbatim: numbers beyond f64 and
+        // duplicate keys both reach the codec.
+        let Cell::Json(value) = parse_cell_for_column(&column(Type::JSON, -1), "1e400").unwrap()
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(value.to_string(), "1e+400");
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::JSON, -1), r#"{"a":1,"a":2}"#).unwrap(),
+            Cell::Json(_)
+        ));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::TIMETZ, -1), "12:00:00+05:30:15").unwrap(),
+            Cell::TimeTz(_)
+        ));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::TIMETZ, -1), "24:00:00-15:59").unwrap(),
+            Cell::TimeTz(_)
+        ));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::DATE, -1), "4713-01-01 BC").unwrap(),
+            Cell::Date(Date::Value(_))
+        ));
+    }
+
+    #[test]
+    fn json_nested_past_serde_limit_keeps_postgres_text() {
+        for typ in [Type::JSON, Type::JSONB] {
+            let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+            assert_eq!(parse_cell_for_column(&column(typ, -1), &deep).unwrap(), Cell::String(deep));
+        }
+        let at_limit =
+            format!("{}{}", "[".repeat(MAX_JSON_NESTING_DEPTH), "]".repeat(MAX_JSON_NESTING_DEPTH));
+        assert!(matches!(
+            parse_cell_for_column(&column(Type::JSON, -1), &at_limit).unwrap(),
+            Cell::Json(_)
+        ));
+    }
+
+    /// Values PostgreSQL accepts that DuckDB cannot store in the column the
+    /// DuckLake destination creates, or that the value model cannot hold. They
+    /// must fail to decode; the row decoders report them as conversion errors
+    /// so only their table stops.
+    #[test]
+    fn values_without_a_destination_representation_are_conversion_errors() {
+        let decimal = ((10 << 16) | 2) + 4;
+        for (column, text) in [
+            (column(Type::NUMERIC, decimal), "NaN"),
+            // `json`, unlike `jsonb`, accepts a lone surrogate; DuckDB JSON
+            // rejects it ("no low surrogate in string").
+            (column(Type::JSON, -1), r#""\ud800""#),
+            (column(Type::INT4_ARRAY, -1), "{{1,2},{3,4}}"),
+            (column(Type::DATE, -1), "262144-01-01"),
+            (column(Type::TIMESTAMP, -1), "294276-12-31 23:59:59"),
+        ] {
+            assert!(parse_cell_for_column(&column, text).is_err(), "{} {text}", column.typ);
+        }
+    }
 
     #[test]
     fn parse_text_array_quoted_null_as_string() {
