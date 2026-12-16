@@ -162,6 +162,7 @@ pub use external_maintenance::{
 pub struct DuckLakeStreamingBatchConfig {
     pub(super) max_rows: usize,
     pub(super) max_bytes: usize,
+    pub(super) multi_table: bool,
 }
 
 impl DuckLakeStreamingBatchConfig {
@@ -174,12 +175,29 @@ impl DuckLakeStreamingBatchConfig {
                 "Streaming batch limits must be nonzero"
             ));
         }
-        Ok(Self { max_rows, max_bytes })
+        Ok(Self { max_rows, max_bytes, multi_table: false })
+    }
+
+    /// Commits the changes of all tables of one write in shared transactions.
+    ///
+    /// By default every table commits on its own, so a write that touches N
+    /// tables creates at least N DuckLake snapshots. All snapshots of a catalog
+    /// draw their id from one sequence, whatever table they write, so many
+    /// small per-table commits compete with each other and with every other
+    /// writer. With shared transactions the row and byte limits bound the whole
+    /// transaction instead of one table's part of it, and a write creates one
+    /// snapshot per full transaction.
+    ///
+    /// The tables of one transaction commit or fail together, and are written
+    /// one after another on one connection.
+    pub fn multi_table(mut self) -> Self {
+        self.multi_table = true;
+        self
     }
 }
 
 impl Default for DuckLakeStreamingBatchConfig {
     fn default() -> Self {
-        Self { max_rows: 16, max_bytes: 32 * 1024 * 1024 }
+        Self { max_rows: 16, max_bytes: 32 * 1024 * 1024, multi_table: false }
     }
 }

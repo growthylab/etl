@@ -656,44 +656,51 @@ fn helper_table_has_column(
 /// stays atomic with its data, including ambiguous commits. Each batch starts
 /// from the watermark the previous one confirmed, so a steady stream of
 /// batches reads no watermark from the lake.
-#[expect(clippy::too_many_arguments, reason = "One table's full streaming write context")]
 pub(super) async fn prepare_and_apply_mutation_table_batches(
     pool: Arc<r2d2::Pool<DuckLakeConnectionManager>>,
     blocking_slots: Arc<Semaphore>,
     config: DuckLakeStreamingBatchConfig,
-    replicated_table_schema: &ReplicatedTableSchema,
-    table_name: DuckLakeTableName,
-    replay_epoch: String,
-    tracked_mutations: Vec<TrackedTableMutation>,
+    tables: Vec<StreamingTableMutations>,
     checkpoint_lease: &mut CheckpointLease,
     progress: &StreamingProgress,
 ) -> EtlResult<()> {
-    let chunks = split_tracked_mutations(config, tracked_mutations);
-    info!(table = %table_name, batch_count = chunks.len(), "ducklake table batches prepared");
+    let (targets, mutations): (Vec<_>, Vec<_>) =
+        tables.into_iter().map(|table| (table.target, table.mutations)).unzip();
+    let transactions = split_into_transactions(config, mutations);
+    let table_names = TableNames(targets.iter().map(|target| &target.table_name).collect());
+    info!(table = %table_names, batch_count = transactions.len(), "ducklake table batches prepared");
 
-    for chunk in chunks {
-        // The previous batch has committed and the next one has not started,
-        // so a maintenance unit may run here. A long sequence of batches on a
-        // fragmented table is exactly when maintenance is most needed and
-        // least able to start. Maintenance never advances a table's
+    for (index, transaction) in transactions.into_iter().enumerate() {
+        // The previous transaction has committed and the next one has not
+        // started, so a maintenance unit may run here. A long sequence of
+        // batches on a fragmented table is exactly when maintenance is most
+        // needed and least able to start. Maintenance never advances a table's
         // watermark, so the confirmed one stays valid across the handover.
-        checkpoint_lease.yield_to_waiting_maintenance(&table_name).await;
-        let mut prepared_batches = Vec::with_capacity(1);
-        push_prepared_mutation_batch(
-            &mut prepared_batches,
-            replicated_table_schema,
-            &table_name,
-            &replay_epoch,
-            chunk,
-        )?;
-
-        let Some(batch) = prepared_batches.pop() else {
+        //
+        // The lease was taken for the first transaction, behind any maintenance
+        // already queued, so handing it over before writing anything would only
+        // make the write wait for a second maintenance unit.
+        if index > 0 {
+            checkpoint_lease.yield_to_waiting_maintenance(&table_names).await;
+        }
+        let mut prepared_batches = Vec::with_capacity(transaction.len());
+        for (table, chunk) in transaction {
+            let target = &targets[table];
+            push_prepared_mutation_batch(
+                &mut prepared_batches,
+                &target.schema,
+                &target.table_name,
+                &target.replay_epoch,
+                chunk,
+            )?;
+        }
+        if prepared_batches.is_empty() {
             continue;
-        };
-        apply_table_batch_with_retry(
+        }
+        apply_table_batches_with_retry(
             Arc::clone(&pool),
             Arc::clone(&blocking_slots),
-            batch,
+            prepared_batches,
             progress,
         )
         .await?;
@@ -702,7 +709,46 @@ pub(super) async fn prepare_and_apply_mutation_table_batches(
     Ok(())
 }
 
+/// Destination identity of one table in a streaming write.
+pub(super) struct StreamingTable {
+    pub(super) schema: ReplicatedTableSchema,
+    pub(super) table_name: DuckLakeTableName,
+    pub(super) replay_epoch: String,
+}
+
+/// One table's pending mutations in a streaming write, in source order.
+pub(super) struct StreamingTableMutations {
+    pub(super) target: StreamingTable,
+    pub(super) mutations: Vec<TrackedTableMutation>,
+}
+
+/// Displays the tables one transaction writes.
+pub(super) struct TableNames<'a>(pub(super) Vec<&'a DuckLakeTableName>);
+
+impl fmt::Display for TableNames<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, table_name) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{table_name}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Applies one atomic per-table batch and retries on failure.
+pub(super) async fn apply_table_batch_with_retry(
+    pool: Arc<r2d2::Pool<DuckLakeConnectionManager>>,
+    blocking_slots: Arc<Semaphore>,
+    batch: PreparedDuckLakeTableBatch,
+    progress: &StreamingProgress,
+) -> EtlResult<()> {
+    apply_table_batches_with_retry(pool, blocking_slots, vec![batch], progress).await
+}
+
+/// Applies the batches of distinct tables in one atomic transaction and retries
+/// on failure. Only streaming batches may share a transaction.
 ///
 /// A streaming batch starts from the watermark the writer confirmed for its
 /// table, if any, and reads the durable watermark otherwise. The caller holds
@@ -711,26 +757,35 @@ pub(super) async fn prepare_and_apply_mutation_table_batches(
 /// again only once the batch has committed: an attempt that fails, times out
 /// or is cancelled leaves the watermark unknown, and every retry rereads the
 /// durable watermark because a failed COMMIT may still have landed.
-pub(super) async fn apply_table_batch_with_retry(
+async fn apply_table_batches_with_retry(
     pool: Arc<r2d2::Pool<DuckLakeConnectionManager>>,
     blocking_slots: Arc<Semaphore>,
-    batch: PreparedDuckLakeTableBatch,
+    batches: Vec<PreparedDuckLakeTableBatch>,
     progress: &StreamingProgress,
 ) -> EtlResult<()> {
-    let streaming = batch.uses_streaming_progress();
-    let replay_epoch = batch.replay_epoch.clone();
-    let known_progress = if streaming {
-        let known = progress.cache().get(&batch.table_name, &replay_epoch);
-        progress.cache().forget(&batch.table_name);
-        known.flatten().map(|last_sequence_key| TableStreamingProgress { last_sequence_key })
-    } else {
-        None
+    let Some(first) = batches.first() else {
+        return Ok(());
     };
+    let batch_kind = first.batch_kind;
+    let streaming = first.uses_streaming_progress();
+    let table_name =
+        TableNames(batches.iter().map(PreparedDuckLakeTableBatch::table_name).collect())
+            .to_string();
+    let batch_id = first.batch_id.clone();
+    let known_progress: Vec<_> = batches
+        .iter()
+        .map(|batch| {
+            if !streaming {
+                return None;
+            }
+            let known = progress.cache().get(&batch.table_name, &batch.replay_epoch);
+            progress.cache().forget(&batch.table_name);
+            known.flatten().map(|last_sequence_key| TableStreamingProgress { last_sequence_key })
+        })
+        .collect();
     let first_attempt = AtomicBool::new(true);
-    let table_name = batch.table_name.clone();
-    let batch_id = batch.batch_id.clone();
-    let batch_kind = batch.batch_kind;
-    let batch = Arc::new(batch);
+    let batches = Arc::new(batches);
+    let attempt_batches = Arc::clone(&batches);
     let progress_table = progress.table().clone();
 
     let committed = retry_with_backoff(
@@ -760,30 +815,37 @@ pub(super) async fn apply_table_batch_with_retry(
             );
         },
         move || {
-            let known_progress =
-                first_attempt.swap(false, Ordering::Relaxed).then_some(known_progress).flatten();
-            let attempt_batch = Arc::clone(&batch);
+            let known_progress = if first_attempt.swap(false, Ordering::Relaxed) {
+                known_progress.clone()
+            } else {
+                vec![None; attempt_batches.len()]
+            };
+            let batches = Arc::clone(&attempt_batches);
             let pool = Arc::clone(&pool);
             let blocking_slots = Arc::clone(&blocking_slots);
             let progress_table = progress_table.clone();
             async move {
                 run_duckdb_blocking_with_context(pool, blocking_slots, move |conn, context| {
-                    if batch_kind == DuckLakeTableBatchKind::Copy {
-                        if applied_batch_marker_exists(conn, attempt_batch.as_ref())? {
-                            record_replayed_batch_skip(attempt_batch.as_ref());
-                            return Ok(None);
+                    if !streaming {
+                        // Copy batches keep the marker path because
+                        // initial-copy retries still depend on per-batch
+                        // idempotency.
+                        for batch in batches.iter() {
+                            if applied_batch_marker_exists(conn, batch)? {
+                                record_replayed_batch_skip(batch);
+                                continue;
+                            }
+                            apply_table_batch(conn, batch, context, &progress_table)?;
                         }
-
-                        apply_table_batch(conn, attempt_batch.as_ref(), context, &progress_table)?;
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
 
-                    apply_table_batches_with_progress(
+                    apply_streaming_transaction(
                         conn,
-                        std::slice::from_ref(attempt_batch.as_ref()),
+                        &batches,
                         context,
                         &progress_table,
-                        known_progress,
+                        &known_progress,
                     )
                 })
                 .await
@@ -813,10 +875,10 @@ pub(super) async fn apply_table_batch_with_retry(
         )
     })?;
 
-    if streaming {
+    for (batch, committed) in batches.iter().zip(committed) {
         progress.cache().record(
-            &table_name,
-            &replay_epoch,
+            &batch.table_name,
+            &batch.replay_epoch,
             committed.map(|progress| progress.last_sequence_key),
         );
     }
@@ -835,38 +897,58 @@ fn mutation_size_hint(mutation: &TableMutation) -> usize {
     }
 }
 
-/// Splits one table's CDC mutations into ordered atomic batch inputs.
+/// Splits CDC mutations into ordered atomic transactions.
 ///
-/// Mutations stay in source order and use the upstream CDC row and byte caps.
+/// `tables` holds one source-ordered mutation list per table. A transaction is
+/// a list of `(table index, mutations)` with each table at most once; it is
+/// filled table after table until the row or byte cap is reached, so a table
+/// may continue in the next transaction. Mutations of one table stay in order.
+fn split_into_transactions(
+    config: DuckLakeStreamingBatchConfig,
+    tables: Vec<Vec<TrackedTableMutation>>,
+) -> Vec<Vec<(usize, Vec<TrackedTableMutation>)>> {
+    let mut transactions = Vec::new();
+    let mut transaction: Vec<(usize, Vec<TrackedTableMutation>)> = Vec::new();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+
+    for (table, mutations) in tables.into_iter().enumerate() {
+        for mutation in mutations {
+            let mutation_bytes = mutation_size_hint(&mutation.mutation);
+            if rows >= config.max_rows
+                || (rows > 0 && bytes.saturating_add(mutation_bytes) > config.max_bytes)
+            {
+                transactions.push(std::mem::take(&mut transaction));
+                rows = 0;
+                bytes = 0;
+            }
+            rows += 1;
+            bytes = bytes.saturating_add(mutation_bytes);
+            match transaction.last_mut() {
+                Some((last, pending)) if *last == table => pending.push(mutation),
+                _ => transaction.push((table, vec![mutation])),
+            }
+        }
+    }
+
+    if !transaction.is_empty() {
+        transactions.push(transaction);
+    }
+
+    transactions
+}
+
+/// Splits one table's CDC mutations into ordered atomic batch inputs.
+#[cfg(test)]
 fn split_tracked_mutations(
     config: DuckLakeStreamingBatchConfig,
     tracked_mutations: Vec<TrackedTableMutation>,
 ) -> Vec<Vec<TrackedTableMutation>> {
-    let mut chunks = Vec::new();
-    let mut pending_mutations = Vec::new();
-    let mut pending_bytes = 0usize;
-
-    for tracked_mutation in tracked_mutations {
-        let mutation_bytes = mutation_size_hint(&tracked_mutation.mutation);
-        if !pending_mutations.is_empty()
-            && pending_bytes.saturating_add(mutation_bytes) > config.max_bytes
-        {
-            chunks.push(std::mem::take(&mut pending_mutations));
-            pending_bytes = 0;
-        }
-        pending_bytes = pending_bytes.saturating_add(mutation_bytes);
-        pending_mutations.push(tracked_mutation);
-        if pending_mutations.len() >= config.max_rows {
-            chunks.push(std::mem::take(&mut pending_mutations));
-            pending_bytes = 0;
-        }
-    }
-
-    if !pending_mutations.is_empty() {
-        chunks.push(pending_mutations);
-    }
-
-    chunks
+    split_into_transactions(config, vec![tracked_mutations])
+        .into_iter()
+        .flatten()
+        .map(|(_, mutations)| mutations)
+        .collect()
 }
 
 /// Prepares every atomic batch of one table's CDC mutations up front.
@@ -1209,88 +1291,86 @@ fn apply_table_batches(
     apply_table_batches_with_progress(conn, batches, operation_context, progress_table, None)
 }
 
-/// Applies prepared batches starting from a known watermark, reading the
-/// durable watermark only when none is known.
+/// Applies prepared batches of one table, each in its own transaction, starting
+/// from a known watermark.
+#[cfg(test)]
 fn apply_table_batches_with_progress(
     conn: &duckdb::Connection,
     batches: &[PreparedDuckLakeTableBatch],
     operation_context: &DuckLakeBlockingOperationContext,
     progress_table: &StreamingProgressTable,
-    known_progress: Option<TableStreamingProgress>,
+    mut known_progress: Option<TableStreamingProgress>,
 ) -> EtlResult<Option<TableStreamingProgress>> {
-    if batches.is_empty() {
-        return Ok(known_progress);
+    for batch in batches {
+        known_progress = apply_streaming_transaction(
+            conn,
+            std::slice::from_ref(batch),
+            operation_context,
+            progress_table,
+            &[known_progress],
+        )?
+        .remove(0);
     }
 
-    let mut streaming_progress = if batches[0].uses_streaming_progress() {
-        match known_progress {
-            Some(progress) => Some(progress),
+    Ok(known_progress)
+}
+
+/// Applies the streaming batches of distinct tables in one transaction and
+/// returns each table's watermark after it.
+///
+/// `known_progress` holds each table's confirmed watermark; the durable one is
+/// read where none is known. Batches the watermark already covers are skipped.
+fn apply_streaming_transaction(
+    conn: &duckdb::Connection,
+    batches: &[PreparedDuckLakeTableBatch],
+    operation_context: &DuckLakeBlockingOperationContext,
+    progress_table: &StreamingProgressTable,
+    known_progress: &[Option<TableStreamingProgress>],
+) -> EtlResult<Vec<Option<TableStreamingProgress>>> {
+    let mut committed = Vec::with_capacity(batches.len());
+    let mut pending = Vec::with_capacity(batches.len());
+    for (batch, known_progress) in batches.iter().zip(known_progress) {
+        let progress = match known_progress {
+            Some(progress) => Some(*progress),
             None => read_table_streaming_progress(
                 conn,
                 progress_table,
-                batches[0].table_name(),
-                &batches[0].replay_epoch,
+                batch.table_name(),
+                &batch.replay_epoch,
             )?,
-        }
-    } else {
-        None
-    };
-
-    for batch in batches {
-        if !batch.uses_streaming_progress() {
-            // Copy batches keep the marker path because initial-copy retries
-            // still depend on per-batch idempotency.
-            if applied_batch_marker_exists(conn, batch)? {
-                record_replayed_batch_skip(batch);
-                continue;
-            }
-
-            apply_table_batch(conn, batch, operation_context, progress_table).map_err(|error| {
-                etl_error!(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake atomic table batch failed",
-                    format!(
-                        "table={}, batch_id={}, batch_kind={}",
-                        batch.table_name,
-                        batch.batch_id,
-                        batch.batch_kind.as_str()
-                    ),
-                    source: error
-                )
-            })?;
+        };
+        if let Some(progress) = progress
+            && matches!(streaming_replay_decision(progress, batch)?, StreamingReplayDecision::Skip)
+        {
+            record_replayed_batch_skip(batch);
+            committed.push(Some(progress));
             continue;
         }
+        pending.push(batch);
+        committed.push(
+            batch
+                .last_sequence_key
+                .map(|last_sequence_key| TableStreamingProgress { last_sequence_key }),
+        );
+    }
 
-        if let Some(progress) = streaming_progress {
-            match streaming_replay_decision(progress, batch)? {
-                StreamingReplayDecision::Skip => {
-                    record_replayed_batch_skip(batch);
-                    continue;
-                }
-                StreamingReplayDecision::Apply => {}
-            }
-        }
-
-        apply_table_batch(conn, batch, operation_context, progress_table).map_err(|error| {
+    if !pending.is_empty() {
+        apply_transaction(conn, &pending, operation_context, progress_table).map_err(|error| {
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
                 "DuckLake atomic table batch failed",
                 format!(
                     "table={}, batch_id={}, batch_kind={}",
-                    batch.table_name,
-                    batch.batch_id,
-                    batch.batch_kind.as_str()
+                    TableNames(pending.iter().map(|batch| batch.table_name()).collect()),
+                    pending[0].batch_id,
+                    pending[0].batch_kind.as_str()
                 ),
                 source: error
             )
         })?;
-
-        streaming_progress = batch
-            .last_sequence_key
-            .map(|last_sequence_key| TableStreamingProgress { last_sequence_key });
     }
 
-    Ok(streaming_progress)
+    Ok(committed)
 }
 
 /// Builds one prepared atomic batch from an ordered slice of tracked mutations.
@@ -2667,33 +2747,62 @@ impl DuckLakeCopyAccumulator {
 }
 
 /// Applies one atomic per-table batch in a single DuckLake transaction.
-///
-/// Every call is one attempt of [`apply_table_batch_with_retry`], which logs
-/// each retry at WARN and returns the error only once retries are exhausted;
-/// the callers that receive it log ERROR. Failures here, including DuckLake
-/// exhausting `ducklake_max_retry_count` at COMMIT (the designed hand-off to
-/// the batch retry), therefore log at WARN: an ERROR for an attempt that the
-/// next retry commits is a false error-group alert (bayes#1988).
 fn apply_table_batch(
     conn: &duckdb::Connection,
     batch: &PreparedDuckLakeTableBatch,
     operation_context: &DuckLakeBlockingOperationContext,
     progress_table: &StreamingProgressTable,
 ) -> EtlResult<()> {
+    apply_transaction(conn, &[batch], operation_context, progress_table)
+}
+
+/// Applies the batches of distinct tables in a single DuckLake transaction,
+/// which creates one snapshot.
+///
+/// Every call is one attempt of [`apply_table_batches_with_retry`], which logs
+/// each retry at WARN and returns the error only once retries are exhausted;
+/// the callers that receive it log ERROR. Failures here, including DuckLake
+/// exhausting `ducklake_max_retry_count` at COMMIT (the designed hand-off to
+/// the batch retry), therefore log at WARN: an ERROR for an attempt that the
+/// next retry commits is a false error-group alert (bayes#1988).
+fn apply_transaction(
+    conn: &duckdb::Connection,
+    batches: &[&PreparedDuckLakeTableBatch],
+    operation_context: &DuckLakeBlockingOperationContext,
+    progress_table: &StreamingProgressTable,
+) -> EtlResult<()> {
     let batch_started = Instant::now();
+    let table_names = TableNames(batches.iter().map(|batch| batch.table_name()).collect());
+    let batch_id =
+        batches.iter().map(|batch| batch.batch_id.as_str()).collect::<Vec<_>>().join(",");
+    let batch_kind = batches.first().map_or("", |batch| batch.batch_kind.as_str());
+    let sub_batch_kind = match batches {
+        [batch] => batch_log_kind(batch),
+        _ => "multi_table",
+    };
+    let prepared_operations: usize =
+        batches.iter().map(|batch| prepared_mutation_count(batch)).sum();
+    let first_sequence_key = batches
+        .iter()
+        .filter_map(|batch| batch.first_sequence_key)
+        .min_by(|left, right| compare_sequence_keys(*left, *right));
+    let last_sequence_key = batches
+        .iter()
+        .filter_map(|batch| batch.last_sequence_key)
+        .max_by(|left, right| compare_sequence_keys(*left, *right));
     let batch_span = tracing::info_span!(
         "ducklake_atomic_batch",
-        table = %batch.table_name,
-        batch_id = %batch.batch_id,
-        batch_kind = batch.batch_kind.as_str(),
-        first_sequence_key = %format_optional_sequence_key(batch.first_sequence_key),
-        last_sequence_key = %format_optional_sequence_key(batch.last_sequence_key),
+        table = %table_names,
+        batch_id = %batch_id,
+        batch_kind,
+        first_sequence_key = %format_optional_sequence_key(first_sequence_key),
+        last_sequence_key = %format_optional_sequence_key(last_sequence_key),
         operation_id = operation_context.operation_id(),
         timeout_ms = operation_context.timeout_ms(),
-        prepared_operations = prepared_mutation_count(batch),
+        prepared_operations,
     );
     let _entered = batch_span.enter();
-    info!("ducklake atomic batch started");
+    info!(tables = batches.len(), "ducklake atomic batch started");
 
     conn.execute_batch("BEGIN TRANSACTION").map_err(|error| {
         warn!(error = %query_log_detail(&error), "error transaction");
@@ -2704,74 +2813,35 @@ fn apply_table_batch(
         )
     })?;
 
-    let mut reusable_staging_table =
-        ReusableStagingTable::new(&batch.table_name, batch.insert_column_names.clone());
+    let mut staging_tables: Vec<_> = batches
+        .iter()
+        .map(|batch| {
+            ReusableStagingTable::new(&batch.table_name, batch.insert_column_names.clone())
+        })
+        .collect();
+    let cleanup = |staging_tables: &[ReusableStagingTable]| {
+        for staging_table in staging_tables {
+            staging_table.cleanup(conn);
+        }
+    };
     let result = (|| -> EtlResult<()> {
-        match &batch.action {
-            PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => {
-                for (operation_index, prepared_mutation) in prepared_mutations.iter().enumerate() {
-                    let operation_kind = match prepared_mutation {
-                        PreparedTableMutation::Upsert(_) => "insert",
-                        PreparedTableMutation::Delete { .. } => "delete",
-                        PreparedTableMutation::Update { .. } => "update",
-                        PreparedTableMutation::SetUpdate { .. } => "set_update",
-                    };
-                    let operation_rows = match prepared_mutation {
-                        PreparedTableMutation::Upsert(rows) => prepared_rows_count(rows),
-                        PreparedTableMutation::Delete { predicates, .. } => predicates.len(),
-                        PreparedTableMutation::Update { .. } => 1,
-                        PreparedTableMutation::SetUpdate { rows, .. } => prepared_rows_count(rows),
-                    };
-                    let operation_span = tracing::info_span!(
-                        "ducklake_batch_operation",
-                        operation_index,
-                        operation_kind,
-                        operation_rows,
-                    );
-                    let _entered = operation_span.enter();
-                    let started = Instant::now();
-                    info!("ducklake batch operation started");
-                    let result = apply_table_mutation(
-                        conn,
-                        batch,
-                        prepared_mutation,
-                        &mut reusable_staging_table,
-                        operation_context,
-                    );
-                    let elapsed_ms = started.elapsed().as_millis() as u64;
-                    let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
-                    if let Err(error) = &result {
-                        #[cfg(feature = "ducklake-query-error-details")]
-                        warn!(mutation = ?prepared_mutation,
-                            insert_column_names = ?batch.insert_column_names,
-                            "ducklake failed operation original input");
-                        warn!(elapsed_ms, batch_elapsed_ms,
-                            error = %query_log_detail(error),
-                            error_kind = ?error.kind(),
-                            interrupt_reason = operation_context.interrupt_reason_label(),
-                            "ducklake batch operation failed");
-                    } else {
-                        info!(elapsed_ms, batch_elapsed_ms, "ducklake batch operation completed");
-                    }
-                    result?;
-                }
-            }
-            PreparedDuckLakeTableBatchAction::Truncate => {
-                apply_truncate_batch_action(conn, &batch.table_name)?;
-            }
+        for (batch, staging_table) in batches.iter().zip(&mut staging_tables) {
+            apply_batch_operations(conn, batch, staging_table, operation_context, batch_started)?;
         }
 
         info!(
             elapsed_ms = batch_started.elapsed().as_millis() as u64,
             "ducklake batch checkpoint starting"
         );
-        if batch.uses_streaming_progress() {
-            update_table_streaming_progress(conn, progress_table, batch)?;
-        } else {
-            insert_applied_batch_marker(conn, batch)?;
+        for batch in batches {
+            if batch.uses_streaming_progress() {
+                update_table_streaming_progress(conn, progress_table, batch)?;
+            } else {
+                insert_applied_batch_marker(conn, batch)?;
+            }
+            #[cfg(feature = "test-utils")]
+            maybe_lose_batch_commit_for_tests(conn, &batch.table_name)?;
         }
-        #[cfg(feature = "test-utils")]
-        maybe_lose_batch_commit_for_tests(conn, &batch.table_name)?;
         Ok(())
     })();
 
@@ -2787,7 +2857,7 @@ fn apply_table_batch(
             super::core::restore_retry_count_after_competing_snapshot_for_tests(conn);
             commit_result.map_err(|error| {
                 warn!(error = %query_log_detail(&error), commit_elapsed_ms = commit_started.elapsed().as_millis() as u64, "error commit");
-                reusable_staging_table.cleanup(conn);
+                cleanup(&staging_tables);
                 etl_error!(
                     ErrorKind::DestinationQueryFailed,
                     "DuckLake COMMIT failed",
@@ -2796,36 +2866,42 @@ fn apply_table_batch(
             })?;
             let commit_elapsed_ms = commit_started.elapsed().as_millis() as u64;
             let cleanup_started = Instant::now();
-            reusable_staging_table.cleanup(conn);
+            cleanup(&staging_tables);
             let staging_cleanup_elapsed_ms = cleanup_started.elapsed().as_millis() as u64;
             histogram!(
                 ETL_DUCKLAKE_BATCH_COMMIT_DURATION_SECONDS,
-                BATCH_KIND_LABEL => batch.batch_kind.as_str(),
-                SUB_BATCH_KIND_LABEL => batch_log_kind(batch),
+                BATCH_KIND_LABEL => batch_kind,
+                SUB_BATCH_KIND_LABEL => sub_batch_kind,
             )
             .record(batch_started.elapsed().as_secs_f64());
             histogram!(
                 ETL_DUCKLAKE_BATCH_PREPARED_MUTATIONS,
-                BATCH_KIND_LABEL => batch.batch_kind.as_str(),
-                SUB_BATCH_KIND_LABEL => batch_log_kind(batch),
+                BATCH_KIND_LABEL => batch_kind,
+                SUB_BATCH_KIND_LABEL => sub_batch_kind,
             )
-            .record(prepared_mutation_count(batch) as f64);
+            .record(prepared_operations as f64);
             info!(
                 elapsed_ms = batch_started.elapsed().as_millis() as u64,
-                table = %batch.table_name,
-                batch_id = %batch.batch_id,
-                batch_kind = batch.batch_kind.as_str(),
-                first_start_lsn = %format_optional_lsn(batch.first_start_lsn),
-                last_commit_lsn = %format_optional_lsn(batch.last_commit_lsn),
-                sub_batch_kind = batch_log_kind(batch),
-                insert_sub_batch_rows = apply_sub_batch_rows(batch),
+                table = %table_names,
+                tables = batches.len(),
+                batch_id = %batch_id,
+                batch_kind,
+                first_start_lsn = %format_optional_lsn(batches.iter().filter_map(|batch| batch.first_start_lsn).min()),
+                last_commit_lsn = %format_optional_lsn(batches.iter().filter_map(|batch| batch.last_commit_lsn).max()),
+                sub_batch_kind,
+                insert_sub_batch_rows = match batches {
+                    [batch] => apply_sub_batch_rows(batch),
+                    _ => None,
+                },
                 commit_elapsed_ms,
                 staging_cleanup_elapsed_ms,
                 "ducklake batch committed"
             );
 
             #[cfg(feature = "test-utils")]
-            maybe_fail_after_committed_batch_for_tests(batch.batch_kind, &batch.table_name)?;
+            for batch in batches {
+                maybe_fail_after_committed_batch_for_tests(batch.batch_kind, &batch.table_name)?;
+            }
 
             Ok(())
         }
@@ -2834,7 +2910,7 @@ fn apply_table_batch(
                 error = %query_log_detail(&err),
                 error_kind = ?err.kind(), "ducklake atomic batch rolling back");
             let rollback = conn.execute_batch("ROLLBACK");
-            reusable_staging_table.cleanup(conn);
+            cleanup(&staging_tables);
             if let Err(err) = rollback {
                 tracing::error!(error = %query_log_detail(&err), "error rollback");
             }
@@ -2842,6 +2918,70 @@ fn apply_table_batch(
             Err(err)
         }
     }
+}
+
+/// Applies one table's prepared operations inside the open transaction.
+fn apply_batch_operations(
+    conn: &duckdb::Connection,
+    batch: &PreparedDuckLakeTableBatch,
+    reusable_staging_table: &mut ReusableStagingTable,
+    operation_context: &DuckLakeBlockingOperationContext,
+    batch_started: Instant,
+) -> EtlResult<()> {
+    let prepared_mutations = match &batch.action {
+        PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => prepared_mutations,
+        PreparedDuckLakeTableBatchAction::Truncate => {
+            return apply_truncate_batch_action(conn, &batch.table_name);
+        }
+    };
+    for (operation_index, prepared_mutation) in prepared_mutations.iter().enumerate() {
+        let operation_kind = match prepared_mutation {
+            PreparedTableMutation::Upsert(_) => "insert",
+            PreparedTableMutation::Delete { .. } => "delete",
+            PreparedTableMutation::Update { .. } => "update",
+            PreparedTableMutation::SetUpdate { .. } => "set_update",
+        };
+        let operation_rows = match prepared_mutation {
+            PreparedTableMutation::Upsert(rows) => prepared_rows_count(rows),
+            PreparedTableMutation::Delete { predicates, .. } => predicates.len(),
+            PreparedTableMutation::Update { .. } => 1,
+            PreparedTableMutation::SetUpdate { rows, .. } => prepared_rows_count(rows),
+        };
+        let operation_span = tracing::info_span!(
+            "ducklake_batch_operation",
+            operation_table = %batch.table_name,
+            operation_index,
+            operation_kind,
+            operation_rows,
+        );
+        let _entered = operation_span.enter();
+        let started = Instant::now();
+        info!("ducklake batch operation started");
+        let result = apply_table_mutation(
+            conn,
+            batch,
+            prepared_mutation,
+            reusable_staging_table,
+            operation_context,
+        );
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+        if let Err(error) = &result {
+            #[cfg(feature = "ducklake-query-error-details")]
+            warn!(mutation = ?prepared_mutation,
+                insert_column_names = ?batch.insert_column_names,
+                "ducklake failed operation original input");
+            warn!(elapsed_ms, batch_elapsed_ms,
+                error = %query_log_detail(error),
+                error_kind = ?error.kind(),
+                interrupt_reason = operation_context.interrupt_reason_label(),
+                "ducklake batch operation failed");
+        } else {
+            info!(elapsed_ms, batch_elapsed_ms, "ducklake batch operation completed");
+        }
+        result?;
+    }
+    Ok(())
 }
 
 /// Applies the truncate action inside an open transaction.
@@ -5122,6 +5262,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The caps bound a whole transaction, across the tables it writes.
+    #[test]
+    fn transactions_fill_up_across_tables_and_keep_table_order() {
+        let config = DuckLakeStreamingBatchConfig::new(8, 1024 * 1024).unwrap();
+        let shape = |tables: Vec<Vec<TrackedTableMutation>>| {
+            split_into_transactions(config, tables)
+                .into_iter()
+                .map(|transaction| {
+                    transaction
+                        .into_iter()
+                        .map(|(table, mutations)| {
+                            let ordinals: Vec<_> = mutations
+                                .iter()
+                                .map(|mutation| mutation.sequence_key().tx_ordinal)
+                                .collect();
+                            (table, ordinals)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            shape(vec![replacement_backlog(3), replacement_backlog(0), replacement_backlog(5)]),
+            vec![vec![(0, vec![0, 1, 2]), (2, vec![0, 1, 2, 3, 4])]]
+        );
+        assert_eq!(
+            shape(vec![replacement_backlog(6), replacement_backlog(4)]),
+            vec![vec![(0, vec![0, 1, 2, 3, 4, 5]), (1, vec![0, 1])], vec![(1, vec![2, 3])]]
+        );
+        assert!(shape(vec![Vec::new()]).is_empty());
     }
 
     #[test]

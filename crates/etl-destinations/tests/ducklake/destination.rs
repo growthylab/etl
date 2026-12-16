@@ -51,7 +51,8 @@ use etl::{
 };
 use etl_config::shared::DuckLakeCopyBufferConfig;
 use etl_destinations::ducklake::{
-    DuckLakeDestination, DuckLakeTableName, S3Config, table_name_to_ducklake_table_name,
+    DuckLakeDestination, DuckLakeStreamingBatchConfig, DuckLakeTableName, S3Config,
+    table_name_to_ducklake_table_name,
 };
 #[cfg(feature = "test-utils")]
 use etl_destinations::ducklake::{
@@ -2163,6 +2164,97 @@ async fn write_events() {
         .unwrap();
     assert_eq!(id, 1);
     assert_eq!(name, "Gadget");
+}
+
+/// One write that touches several tables creates one DuckLake snapshot when
+/// tables share transactions, even when repeated Relation messages separate
+/// their changes, and survives a lost commit acknowledgement and a replay.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn write_events_commits_all_tables_in_one_snapshot() {
+    use etl::event::{InsertEvent, RelationEvent};
+
+    let _guard = acquire_ducklake_test_hook_guard().await;
+    reset_ducklake_test_hooks();
+
+    let lake = create_test_lake("write_events_commits_all_tables_in_one_snapshot").await;
+    let catalog_url = lake.catalog_url.clone();
+    let data_url = lake.data_url.clone();
+
+    let store = MemoryStore::new();
+    let mut schemas = Vec::new();
+    let mut table_names = Vec::new();
+    for (id, name) in [(61, "shared_a"), (62, "shared_b"), (63, "shared_c")] {
+        let schema = make_schema(id, "public", name);
+        table_names.push(table_name_to_ducklake_table_name(&schema.name).unwrap());
+        schemas.push(make_replicated_table_schema(&schema));
+        store.store_table_schema(schema).await.unwrap();
+    }
+    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 4, store)
+        .streaming_batch(
+            DuckLakeStreamingBatchConfig::new(4096, 32 * 1024 * 1024).unwrap().multi_table(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    // Two rows per table, interleaved, each preceded by the table's Relation.
+    let write = |commit_lsn: u64| {
+        let mut events = Vec::new();
+        let mut tx_ordinal = 0;
+        for row in 0..2 {
+            for schema in &schemas {
+                events.push(Event::Relation(RelationEvent {
+                    replicated_table_schema: schema.clone(),
+                }));
+                events.push(Event::Insert(InsertEvent {
+                    commit_lsn: PgLsn::from(commit_lsn),
+                    tx_ordinal,
+                    replicated_table_schema: schema.clone(),
+                    table_row: TableRow::new(vec![
+                        Cell::I32(i32::try_from(commit_lsn).unwrap() + row),
+                        Cell::String(format!("row-{row}")),
+                    ]),
+                }));
+                tx_ordinal += 1;
+            }
+        }
+        events
+    };
+    let visible: Vec<_> = table_names.iter().collect();
+    let snapshot_id = async || -> i64 {
+        open_lake_conn_when_tables_visible(&catalog_url, &data_url, &visible)
+            .await
+            .query_row("select max(snapshot_id) from ducklake_snapshots('lake')", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+
+    // The first write also creates the tables.
+    let first: Vec<_> =
+        write(100).into_iter().filter(|event| matches!(event, Event::Insert(_))).collect();
+    destination.write_events(first).await.unwrap();
+    let before = snapshot_id().await;
+
+    destination.write_events(write(200)).await.unwrap();
+    assert_eq!(snapshot_id().await, before + 1, "three tables must share one snapshot");
+
+    // The commit lands but its acknowledgement is lost: the retry finds every
+    // table's watermark and writes nothing.
+    arm_fail_after_atomic_batch_commit_once_for_tests(&table_names[1].id());
+    destination.write_events(write(300)).await.unwrap();
+    assert_eq!(snapshot_id().await, before + 2);
+
+    // PostgreSQL resends what it was not told was durable.
+    destination.write_events(write(300)).await.unwrap();
+    assert_eq!(snapshot_id().await, before + 2);
+
+    let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &visible).await;
+    for table_name in &table_names {
+        assert_eq!(count_rows(&conn, table_name), 6, "{table_name}");
+    }
+    reset_ducklake_test_hooks();
 }
 
 /// `write_events` preserves row/schema pairing when a single destination batch

@@ -32,6 +32,7 @@ ducklake = [
     "dep:uuid",
     "dep:etl-maintenance",
     "etl-maintenance/ducklake",
+    "dep:futures",
     "dep:humantime",
     "dep:metrics",
     "dep:parking_lot",
