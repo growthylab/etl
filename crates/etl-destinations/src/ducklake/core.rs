@@ -54,8 +54,9 @@ use crate::{
         DuckLakeTableName, LAKE_CATALOG, S3Config,
         batches::{
             DuckLakeCopyAccumulator, INITIAL_RETRY_DELAY_MS, MAX_COMMIT_RETRIES,
-            MAX_RETRY_DELAY_MS, PreparedDuckLakeCopyBatch, TableMutation, TrackedTableMutation,
-            TrackedTruncateEvent, apply_table_batch_with_retry, ducklake_retry_decision,
+            MAX_RETRY_DELAY_MS, PreparedDuckLakeCopyBatch, StreamingTable, StreamingTableMutations,
+            TableMutation, TableNames, TrackedTableMutation, TrackedTruncateEvent,
+            apply_table_batch_with_retry, ducklake_retry_decision,
             ensure_applied_batches_table_exists, ensure_streaming_progress_table_exists,
             jitter_ducklake_retry_delay, prepare_and_apply_mutation_table_batches,
             prepare_copy_complete_table_batch, prepare_copy_table_batch,
@@ -3370,7 +3371,8 @@ where
     /// Writes streaming CDC events to the destination.
     ///
     /// Insert, Update, and Delete events are grouped by table and written in
-    /// parallel, each table in its own async task. Each DuckDB attempt acquires
+    /// parallel, each table in its own async task, or together in shared
+    /// transactions when the streaming batch configuration asks for it. Each DuckDB attempt acquires
     /// one blocking slot before entering `spawn_blocking`. Each table's ordered
     /// CDC stream is split into atomic sub-batches, applied on a reused DuckDB
     /// connection per retry attempt, and acknowledged through one per-table
@@ -3386,8 +3388,15 @@ where
             // Accumulate row events, stopping at the first DDL or truncate
             // boundary.
             while let Some(event) = event_iter.peek() {
-                if matches!(event, Event::Relation(_) | Event::Truncate(_)) {
-                    break;
+                match event {
+                    Event::Relation(relation)
+                        if self.is_applied_relation(&relation.replicated_table_schema).await? =>
+                    {
+                        event_iter.next();
+                        continue;
+                    }
+                    Event::Relation(_) | Event::Truncate(_) => break,
+                    _ => {}
                 }
 
                 let Some(event) = event_iter.next() else {
@@ -3504,86 +3513,8 @@ where
             if !table_id_to_mutations.is_empty() {
                 self.ensure_applied_batches_table_exists().await?;
                 self.ensure_streaming_progress_table_exists().await?;
-                let mut join_set = JoinSet::new();
-
-                for (_, mutation_segments) in table_id_to_mutations {
-                    let destination = self.clone();
-
-                    join_set.spawn(async move {
-                        for segment in mutation_segments {
-                            let DuckLakeTableReplayCursor {
-                                table_name: destination_table_name,
-                                replay_epoch,
-                                last_sequence_key,
-                                table_write_permit: replay_table_write_permit,
-                            } = destination
-                                .read_table_replay_cursor(&segment.replicated_table_schema)
-                                .await?;
-                            let pending_mutations = retain_mutations_after_sequence_key(
-                                segment.mutations,
-                                last_sequence_key,
-                            );
-                            if pending_mutations.is_empty() {
-                                debug!(
-                                    table = %destination_table_name,
-                                    "ducklake streaming mutation replay skipped, no pending events"
-                                );
-                                continue;
-                            }
-                            // Schema reconciliation also acquires the table
-                            // write slot.
-                            drop(replay_table_write_permit);
-                            let ready_table_name = destination
-                                .ensure_table_ready_for_streaming_schema(
-                                    &segment.replicated_table_schema,
-                                )
-                                .await?;
-                            debug_assert_eq!(ready_table_name, destination_table_name);
-                            let _table_write_permit = destination
-                                .acquire_table_write_slot(&destination_table_name)
-                                .await?;
-                            let checkpoint_wait_started = tokio::time::Instant::now();
-                            let mut checkpoint_lease = destination.acquire_checkpoint_lease().await;
-                            let checkpoint_wait = checkpoint_wait_started.elapsed();
-                            if checkpoint_wait > Duration::from_secs(1) {
-                                info!(
-                                    table = %destination_table_name,
-                                    checkpoint_wait_ms = checkpoint_wait.as_millis() as u64,
-                                    "ducklake waited for checkpoint gate before streaming write"
-                                );
-                            }
-                            let is_first_streaming_batch = last_sequence_key.is_none();
-                            info!(
-                                table = %destination_table_name,
-                                pending_mutation_count = pending_mutations.len(),
-                                is_first_streaming_batch,
-                                "ducklake applying streaming mutations"
-                            );
-
-                            prepare_and_apply_mutation_table_batches(
-                                destination.streaming_pool()?,
-                                Arc::clone(&destination.blocking_slots),
-                                destination.embedding.streaming_batch,
-                                &segment.replicated_table_schema,
-                                destination_table_name.clone(),
-                                replay_epoch,
-                                pending_mutations,
-                                &mut checkpoint_lease,
-                                &destination.streaming_progress,
-                            )
-                            .await?;
-                            info!(
-                                table = %destination_table_name,
-                                is_first_streaming_batch,
-                                "ducklake applied streaming mutations"
-                            );
-                        }
-
-                        Ok::<(), etl::error::EtlError>(())
-                    });
-                }
-
-                finish_table_tasks(&mut join_set).await?;
+                let tables = table_id_to_mutations.into_values().collect();
+                self.write_table_mutations(tables).await?;
             }
 
             // Apply schema changes sequentially before any later row events
@@ -3681,6 +3612,142 @@ where
         }
 
         Ok(())
+    }
+
+    /// Returns whether a relation describes exactly the schema the destination
+    /// table already has.
+    ///
+    /// PostgreSQL repeats a table's Relation message after any invalidation of
+    /// its relation cache, such as an `ANALYZE` or a `GRANT`, so most relations
+    /// change nothing. Those are not a boundary for the surrounding row
+    /// changes.
+    async fn is_applied_relation(&self, schema: &ReplicatedTableSchema) -> EtlResult<bool> {
+        let metadata = self.store.get_destination_table_metadata(schema.id()).await?;
+        Ok(metadata.is_some_and(|metadata| {
+            !metadata.is_pending()
+                && metadata.snapshot_id() == schema.inner().snapshot_id
+                && metadata.replication_mask() == schema.replication_mask()
+        }))
+    }
+
+    /// Writes the row changes between two schema boundaries.
+    ///
+    /// `tables` holds each table's ordered segments. Tables are written
+    /// concurrently, each in its own transactions, unless
+    /// [`crate::ducklake::DuckLakeStreamingBatchConfig::multi_table`] is set.
+    async fn write_table_mutations(&self, tables: Vec<Vec<TableMutationSegment>>) -> EtlResult<()> {
+        let groups = if self.embedding.streaming_batch.multi_table {
+            vec![tables]
+        } else {
+            tables.into_iter().map(|table| vec![table]).collect()
+        };
+
+        let mut join_set = JoinSet::new();
+        for group in groups {
+            let destination = self.clone();
+            join_set.spawn(async move {
+                // A table's next segment has another schema and must follow the
+                // previous one, so the n-th segments of all tables go together.
+                let mut tables: Vec<_> = group.into_iter().map(Vec::into_iter).collect();
+                loop {
+                    let segments: Vec<_> = tables.iter_mut().filter_map(Iterator::next).collect();
+                    if segments.is_empty() {
+                        return Ok(());
+                    }
+                    destination.write_segments(segments).await?;
+                }
+            });
+        }
+        finish_table_tasks(&mut join_set).await
+    }
+
+    /// Writes one segment of each of some distinct tables in shared
+    /// transactions, skipping what each table's replay cursor already covers.
+    async fn write_segments(&self, segments: Vec<TableMutationSegment>) -> EtlResult<()> {
+        // Every table finishes its preparation, which may run DDL, before the
+        // first failure is returned.
+        let prepared =
+            futures::future::join_all(segments.into_iter().map(|s| self.prepare_segment(s))).await;
+        let mut tables = Vec::with_capacity(prepared.len());
+        for table in prepared {
+            tables.extend(table?);
+        }
+        if tables.is_empty() {
+            return Ok(());
+        }
+
+        // One order for every writer, so two writes that share tables cannot
+        // wait for each other.
+        tables.sort_by_key(|table| table.target.table_name.id());
+        let mut table_write_permits = Vec::with_capacity(tables.len());
+        for table in &tables {
+            table_write_permits
+                .push(self.acquire_table_write_slot(&table.target.table_name).await?);
+        }
+        let table_names =
+            TableNames(tables.iter().map(|table| &table.target.table_name).collect()).to_string();
+        let checkpoint_wait_started = tokio::time::Instant::now();
+        let mut checkpoint_lease = self.acquire_checkpoint_lease().await;
+        let checkpoint_wait = checkpoint_wait_started.elapsed();
+        if checkpoint_wait > Duration::from_secs(1) {
+            info!(
+                table = %table_names,
+                checkpoint_wait_ms = checkpoint_wait.as_millis() as u64,
+                "ducklake waited for checkpoint gate before streaming write"
+            );
+        }
+        info!(
+            table = %table_names,
+            pending_mutation_count = tables.iter().map(|table| table.mutations.len()).sum::<usize>(),
+            "ducklake applying streaming mutations"
+        );
+
+        prepare_and_apply_mutation_table_batches(
+            self.streaming_pool()?,
+            Arc::clone(&self.blocking_slots),
+            self.embedding.streaming_batch,
+            tables,
+            &mut checkpoint_lease,
+            &self.streaming_progress,
+        )
+        .await?;
+        info!(table = %table_names, "ducklake applied streaming mutations");
+        Ok(())
+    }
+
+    /// Makes one segment's table ready and drops the mutations its replay
+    /// cursor already covers. Returns `None` when nothing is left.
+    async fn prepare_segment(
+        &self,
+        segment: TableMutationSegment,
+    ) -> EtlResult<Option<StreamingTableMutations>> {
+        let DuckLakeTableReplayCursor {
+            table_name,
+            replay_epoch,
+            last_sequence_key,
+            table_write_permit: replay_table_write_permit,
+        } = self.read_table_replay_cursor(&segment.replicated_table_schema).await?;
+        let mutations = retain_mutations_after_sequence_key(segment.mutations, last_sequence_key);
+        if mutations.is_empty() {
+            debug!(
+                table = %table_name,
+                "ducklake streaming mutation replay skipped, no pending events"
+            );
+            return Ok(None);
+        }
+        // Schema reconciliation also acquires the table write slot.
+        drop(replay_table_write_permit);
+        let ready_table_name =
+            self.ensure_table_ready_for_streaming_schema(&segment.replicated_table_schema).await?;
+        debug_assert_eq!(ready_table_name, table_name);
+        Ok(Some(StreamingTableMutations {
+            target: StreamingTable {
+                schema: segment.replicated_table_schema,
+                table_name,
+                replay_epoch,
+            },
+            mutations,
+        }))
     }
 
     /// Creates a DuckLake table and brackets the DDL with destination metadata
@@ -4739,7 +4806,7 @@ impl CheckpointLease {
     ///
     /// Nothing happens when no maintenance is waiting, so the common path
     /// costs one atomic load.
-    pub(super) async fn yield_to_waiting_maintenance(&mut self, table_name: &DuckLakeTableName) {
+    pub(super) async fn yield_to_waiting_maintenance(&mut self, table_names: &TableNames<'_>) {
         if self.waiters.load(Ordering::SeqCst) == 0 {
             return;
         }
@@ -4748,7 +4815,7 @@ impl CheckpointLease {
         self.guard = None;
         self.guard = Some(Arc::clone(&self.gate).read_owned().await);
         info!(
-            table = %table_name,
+            table = %table_names,
             waited_ms = started.elapsed().as_millis() as u64,
             "ducklake yielded the writer gate to waiting maintenance"
         );
