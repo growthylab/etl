@@ -199,7 +199,17 @@ async fn finish_table_tasks(tasks: &mut tokio::task::JoinSet<EtlResult<()>>) -> 
             // A returned error may carry opt-in row-bearing diagnostics.
             // Consumer opt-in preserves the complete original failure
             // diagnostics.
-            tracing::error!(error = %super::diagnostics::query_log_detail(&error), error_kind = ?error.kind(), "ducklake table task failed");
+            if is_ducklake_shutdown_requested_error(&error) {
+                // Shutdown interrupted the table task; this is normal shutdown,
+                // not a table failure (bayes#2763).
+                tracing::debug!(
+                    error = %super::diagnostics::query_log_detail(&error),
+                    error_kind = ?error.kind(),
+                    "ducklake table task interrupted by shutdown"
+                );
+            } else {
+                tracing::error!(error = %super::diagnostics::query_log_detail(&error), error_kind = ?error.kind(), "ducklake table task failed");
+            }
             if first_error.is_none() {
                 first_error = Some(error);
             }
@@ -4950,6 +4960,23 @@ mod tests {
         assert!(completed.load(Ordering::SeqCst));
         assert!(tasks.is_empty());
         assert_eq!(logs.messages(tracing::Level::ERROR), ["ducklake table task failed"; 2]);
+    }
+
+    /// A table task stopped by DuckLake shutdown is normal shutdown, not a
+    /// failure (bayes#2763). It must not raise the `ducklake table task failed`
+    /// ERROR that alerts on error-group fingerprints.
+    #[tokio::test]
+    async fn shutdown_interrupted_table_task_does_not_log_error() {
+        let logs = crate::ducklake::log_capture::LevelCapture::default();
+        let _logs = tracing::subscriber::set_default(logs.clone());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async { Err(crate::ducklake::client::ducklake_shutdown_requested_error()) });
+        let error = finish_table_tasks(&mut tasks)
+            .await
+            .expect_err("an interrupted table task still fails the batch");
+        assert!(is_ducklake_shutdown_requested_error(&error));
+        assert!(tasks.is_empty());
+        assert_eq!(logs.messages(tracing::Level::ERROR), Vec::<String>::new());
     }
 
     #[test]
