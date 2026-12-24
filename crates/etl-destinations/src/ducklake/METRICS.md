@@ -11,7 +11,8 @@ The metrics fall into four groups:
   for time foreground ingestion was quiesced by the Kubernetes maintenance
   plane.
 - table-health samples: gauges recorded by a background sampler every 30 seconds
-  from the PostgreSQL DuckLake metadata catalog. They describe the current shape
+  (`DuckLakeDestinationBuilder::metrics_sampling_interval`; `None` turns it off,
+  including the catalog-backlog gauges) from the PostgreSQL DuckLake metadata catalog. They describe the current shape
   of tables known to the current destination instance.
 - catalog-backlog gauges: current global snapshot and deletion backlog in the
   attached DuckLake catalog.

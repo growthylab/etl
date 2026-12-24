@@ -867,6 +867,19 @@ impl<S> DuckLakeDestinationBuilder<S> {
         self
     }
 
+    /// Sets how often the background sampler reads storage metrics from the
+    /// PostgreSQL catalog, every 30 seconds by default.
+    ///
+    /// Each round runs one catalog-wide statement and two per table known to
+    /// this destination. `None` does not start the sampler, for a host
+    /// that installs no `metrics` recorder and would discard the samples; the
+    /// table-health and catalog-backlog metrics are then never recorded.
+    /// External maintenance samples the catalog itself and is not affected.
+    pub fn metrics_sampling_interval(mut self, interval: Option<Duration>) -> Self {
+        self.embedding.metrics_sampling_interval = interval;
+        self
+    }
+
     /// Records streaming progress in `__etl_streaming_progress_<suffix>`
     /// instead of the table shared by every pipeline of the catalog.
     ///
@@ -896,6 +909,13 @@ where
     /// Validates the configuration and creates the destination.
     pub async fn build(self) -> EtlResult<DuckLakeDestination<S>> {
         let mut embedding = self.embedding;
+        if embedding.metrics_sampling_interval.is_some_and(|interval| interval.is_zero()) {
+            return Err(etl_error!(
+                ErrorKind::ConfigError,
+                "DuckLake metrics sampling interval must be greater than zero",
+                "Use `None` to turn sampling off"
+            ));
+        }
         if let Some(suffix) = &self.streaming_progress_table_suffix {
             // The external maintenance runner prunes the shared progress table,
             // which a pipeline with its own table keeps appending to, and never
@@ -2327,14 +2347,17 @@ where
                 interrupt_duckdb_connections_on_process_shutdown(shutdown_signal_manager).await;
             })
             .await;
-        destination.metrics_sampler = Arc::new(
-            spawn_ducklake_metrics_sampler(
-                metadata_schema.to_string(),
-                metadata_pg_pool.clone(),
-                Arc::clone(&applied_tables),
-            )?
-            .into(),
-        );
+        if let Some(sampling_interval) = destination.embedding.metrics_sampling_interval {
+            destination.metrics_sampler = Arc::new(
+                spawn_ducklake_metrics_sampler(
+                    metadata_schema.to_string(),
+                    metadata_pg_pool.clone(),
+                    Arc::clone(&applied_tables),
+                    sampling_interval,
+                )?
+                .into(),
+            );
+        }
         match external_maintenance.mode {
             DuckLakeMaintenanceMode::Disabled => {
                 info!("ducklake external maintenance watcher disabled by configuration");
@@ -6151,6 +6174,38 @@ mod tests {
                 .await
                 .expect("failed to read pending replay epoch");
             assert_eq!(pending_replay_epoch, None);
+        }
+
+        /// The sampler runs by default, and a host without a metrics recorder
+        /// can leave it out.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metrics_sampling_interval_controls_the_sampler() {
+            let dir = TempDir::new().expect("failed to create temp dir");
+            let data = path_to_file_url(&dir.path().join("data"));
+            let (_catalog_database, catalog) = create_catalog_database().await;
+            let builder = || {
+                DuckLakeDestination::builder(catalog.clone(), data.clone(), 1, MemoryStore::new())
+            };
+
+            let sampled = builder().build().await.expect("failed to create destination");
+            assert!(sampled.metrics_sampler.is_some());
+            sampled.shutdown().await.expect("failed to shut down");
+
+            let unsampled = builder()
+                .metrics_sampling_interval(None)
+                .build()
+                .await
+                .expect("failed to create destination");
+            assert!(unsampled.metrics_sampler.is_none());
+            unsampled.shutdown().await.expect("failed to shut down");
+
+            let error = builder()
+                .metrics_sampling_interval(Some(Duration::ZERO))
+                .build()
+                .await
+                .err()
+                .expect("a zero interval must be rejected");
+            assert_eq!(error.kind(), ErrorKind::ConfigError);
         }
 
         #[tokio::test(flavor = "multi_thread")]
