@@ -55,8 +55,9 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             parse_cell_from_postgres_text_array(str, |str| Ok(Some(str.parse()?)), ArrayCell::I64)
         }
         Type::FLOAT4 => Ok(Cell::F32(str.parse()?)),
-        // pgvector is lowered to FLOAT4_ARRAY in the schema snapshot. Its
-        // scalar text format uses brackets, unlike PostgreSQL array literals.
+        // Schema snapshots stored before pgvector recognition moved to the
+        // destination hold vector columns as FLOAT4_ARRAY. Their text format
+        // uses brackets, unlike PostgreSQL array literals.
         Type::FLOAT4_ARRAY if str.starts_with('[') && str.ends_with(']') => {
             let values = str[1..str.len() - 1]
                 .split(',')
