@@ -1388,26 +1388,73 @@ fn ensure_ducklake_schema_plan_recoverable(
     Ok(())
 }
 
+/// Executes one DDL statement, keeping its SQL in the error detail.
+fn execute_ddl_blocking(
+    conn: &duckdb::Connection,
+    sql: &str,
+    description: &'static str,
+) -> EtlResult<()> {
+    conn.execute_batch(sql).map_err(|source| {
+        etl_error!(
+            ErrorKind::DestinationQueryFailed,
+            description,
+            format_query_error_detail(sql),
+            source: source
+        )
+    })
+}
+
+/// Runs `apply` in one DuckLake transaction on `table_name` and leaves no
+/// transaction open on the pooled connection when it fails.
+fn run_ddl_transaction_blocking(
+    conn: &duckdb::Connection,
+    table_name: &DuckLakeTableName,
+    apply: impl FnOnce() -> EtlResult<()>,
+) -> EtlResult<()> {
+    execute_ddl_blocking(conn, "begin transaction", "DuckLake DDL transaction failed")?;
+
+    let apply_result = apply();
+    #[cfg(feature = "test-utils")]
+    let apply_result = apply_result.and_then(|()| {
+        maybe_commit_competing_snapshot_before_schema_commit_for_tests(conn, table_name)
+    });
+
+    if let Err(error) = apply_result {
+        if let Err(rollback_error) = conn.execute_batch("rollback") {
+            warn!(
+                error = %rollback_error,
+                table = %table_name,
+                "ducklake ddl rollback failed"
+            );
+        }
+        return Err(error);
+    }
+
+    let commit_result =
+        execute_ddl_blocking(conn, "commit", "DuckLake DDL transaction commit failed");
+    #[cfg(feature = "test-utils")]
+    restore_retry_count_after_competing_snapshot_for_tests(conn);
+    if commit_result.is_err() {
+        // DuckDB normally ends a transaction whose COMMIT failed; make sure the
+        // pooled connection never carries an open one into the next attempt.
+        if let Err(rollback_error) = conn.execute_batch("rollback") {
+            debug!(
+                error = %rollback_error,
+                table = %table_name,
+                "ducklake ddl had no transaction left after failed commit"
+            );
+        }
+    }
+    commit_result
+}
+
 /// Applies one schema plan in a single DuckLake transaction.
 fn apply_schema_plan_blocking(
     conn: &duckdb::Connection,
     table_name: &DuckLakeTableName,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
-    let execute_ddl = |sql: &str, description: &'static str| -> EtlResult<()> {
-        conn.execute_batch(sql).map_err(|source| {
-            etl_error!(
-                ErrorKind::DestinationQueryFailed,
-                description,
-                format_query_error_detail(sql),
-                source: source
-            )
-        })
-    };
-
-    execute_ddl("begin transaction", "DuckLake DDL transaction failed")?;
-
-    let apply_result = (|| -> EtlResult<()> {
+    run_ddl_transaction_blocking(conn, table_name, || {
         let column_names = read_ducklake_table_column_names_blocking(conn, table_name)?;
         let nullable_column_names = read_ducklake_nullable_column_names_blocking(conn, table_name)?;
         let DuckLakeSchemaDdlPlan { statements, column_names: _column_names } =
@@ -1419,41 +1466,11 @@ fn apply_schema_plan_blocking(
             )?;
 
         for statement in statements {
-            execute_ddl(&statement.sql, statement.error_description)?;
+            execute_ddl_blocking(conn, &statement.sql, statement.error_description)?;
         }
-
-        #[cfg(feature = "test-utils")]
-        maybe_commit_competing_snapshot_before_schema_commit_for_tests(conn, table_name)?;
 
         Ok(())
-    })();
-
-    if let Err(error) = apply_result {
-        if let Err(rollback_error) = conn.execute_batch("rollback") {
-            warn!(
-                error = %rollback_error,
-                table = %table_name,
-                "ducklake schema change rollback failed"
-            );
-        }
-        return Err(error);
-    }
-
-    let commit_result = execute_ddl("commit", "DuckLake DDL transaction commit failed");
-    #[cfg(feature = "test-utils")]
-    restore_retry_count_after_competing_snapshot_for_tests(conn);
-    if commit_result.is_err() {
-        // DuckDB normally ends a transaction whose COMMIT failed; make sure the
-        // pooled connection never carries an open one into the next attempt.
-        if let Err(rollback_error) = conn.execute_batch("rollback") {
-            debug!(
-                error = %rollback_error,
-                table = %table_name,
-                "ducklake schema change had no transaction left after failed commit"
-            );
-        }
-    }
-    commit_result
+    })
 }
 
 /// Renders a shared plan using live DuckLake name and nullability state.
@@ -2421,46 +2438,13 @@ where
         self.ensure_streaming_progress_table_exists().await?;
         let _checkpoint_guard = self.acquire_mutation_guard().await;
         let replay_epoch = self.begin_table_replay_epoch_transition(&table_name).await?;
-        let table_name_for_truncate = table_name.clone();
-        self.run_duckdb_blocking(move |conn| -> EtlResult<()> {
-            conn.execute_batch("BEGIN TRANSACTION").map_err(|e| {
-                etl_error!(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake BEGIN TRANSACTION failed",
-                    source: e
-                )
-            })?;
-
-            let result = (|| -> EtlResult<()> {
-                let target_table = qualified_lake_table_name(&table_name_for_truncate);
-                let truncate_table_sql = format!("TRUNCATE TABLE {target_table};");
-                conn.execute_batch(&truncate_table_sql).map_err(|e| {
-                    etl_error!(
-                        ErrorKind::DestinationQueryFailed,
-                        "DuckLake TRUNCATE TABLE failed",
-                        format_query_error_detail(&truncate_table_sql),
-                        source: e
-                    )
-                })?;
-                Ok(())
-            })();
-
-            match result {
-                Ok(()) => conn.execute_batch("COMMIT").map_err(|e| {
-                    etl_error!(
-                        ErrorKind::DestinationQueryFailed,
-                        "DuckLake COMMIT failed",
-                        source: e
-                    )
-                }),
-                Err(error) => {
-                    let err = conn.execute_batch("ROLLBACK");
-                    if let Err(err) = err {
-                        tracing::error!(error = %err, "error rollback");
-                    }
-                    Err(error)
-                }
-            }
+        let ddl_table_name = table_name.clone();
+        let truncate_table_sql =
+            format!("TRUNCATE TABLE {};", qualified_lake_table_name(&table_name));
+        self.run_ddl_with_retry(&table_name, "truncate_table", move |conn| {
+            run_ddl_transaction_blocking(conn, &ddl_table_name, || {
+                execute_ddl_blocking(conn, &truncate_table_sql, "DuckLake TRUNCATE TABLE failed")
+            })
         })
         .await?;
         self.complete_table_replay_epoch_transition(&table_name, &replay_epoch).await?;
@@ -2488,47 +2472,13 @@ where
         self.ensure_streaming_progress_table_exists().await?;
         let _checkpoint_guard = self.acquire_mutation_guard().await;
         let replay_epoch = self.begin_table_replay_epoch_transition(&table_name).await?;
-        let table_name_for_drop = table_name.clone();
-
-        self.run_duckdb_blocking(move |conn| -> EtlResult<()> {
-            conn.execute_batch("begin transaction").map_err(|e| {
-                etl_error!(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake BEGIN TRANSACTION failed",
-                    source: e
-                )
-            })?;
-
-            let result = (|| -> EtlResult<()> {
-                let table_name = qualified_lake_table_name(&table_name_for_drop);
-                let drop_table_sql = format!("drop table if exists {table_name};");
-                conn.execute_batch(&drop_table_sql).map_err(|e| {
-                    etl_error!(
-                        ErrorKind::DestinationQueryFailed,
-                        "DuckLake DROP TABLE failed",
-                        format_query_error_detail(&drop_table_sql),
-                        source: e
-                    )
-                })?;
-                Ok(())
-            })();
-
-            match result {
-                Ok(()) => conn.execute_batch("commit").map_err(|e| {
-                    etl_error!(
-                        ErrorKind::DestinationQueryFailed,
-                        "DuckLake COMMIT failed",
-                        source: e
-                    )
-                }),
-                Err(error) => {
-                    let err = conn.execute_batch("rollback");
-                    if let Err(err) = err {
-                        tracing::error!(error = %err, "error rollback");
-                    }
-                    Err(error)
-                }
-            }
+        let ddl_table_name = table_name.clone();
+        let drop_table_sql =
+            format!("drop table if exists {};", qualified_lake_table_name(&table_name));
+        self.run_ddl_with_retry(&table_name, "drop_table", move |conn| {
+            run_ddl_transaction_blocking(conn, &ddl_table_name, || {
+                execute_ddl_blocking(conn, &drop_table_sql, "DuckLake DROP TABLE failed")
+            })
         })
         .await?;
         self.complete_table_replay_epoch_transition(&table_name, &replay_epoch).await?;
@@ -3111,14 +3061,40 @@ where
 
         let _table_write_permit = self.acquire_table_write_slot(table_name).await?;
         let _checkpoint_guard = self.acquire_mutation_guard().await;
-        let pool = self.streaming_pool()?;
-        let table_name = table_name.clone();
-        let plan = Arc::new(plan.clone());
+        let ddl_table_name = table_name.clone();
+        let plan = plan.clone();
 
-        // A DDL commit races every other writer of the shared catalog for the
-        // next snapshot id, exactly like a data batch. Each attempt rereads the
-        // live columns and replans, so replaying after an ambiguous COMMIT that
-        // did land is a no-op rather than a duplicate ALTER.
+        // Each attempt rereads the live columns and replans, so replaying after
+        // an ambiguous COMMIT that did land is a no-op, not a duplicate ALTER.
+        self.run_ddl_with_retry(table_name, "schema_change", move |conn| {
+            apply_schema_plan_blocking(conn, &ddl_table_name, &plan)
+        })
+        .await
+    }
+
+    /// Runs one table's DDL, replaying it when its commit fails.
+    ///
+    /// A DDL commit races every other writer of the shared catalog for the
+    /// next snapshot id, exactly like a data batch, and can lose more often
+    /// than DuckLake's own `ducklake_max_retry_count` allows. Without a replay
+    /// here that error is final: during table setup it parks the table in
+    /// `Errored` until an operator resets it, and in the apply loop it restarts
+    /// the pipeline.
+    ///
+    /// `ddl` must be idempotent, because a COMMIT that reported a failure may
+    /// have landed.
+    async fn run_ddl_with_retry<F>(
+        &self,
+        table_name: &DuckLakeTableName,
+        operation: &'static str,
+        ddl: F,
+    ) -> EtlResult<()>
+    where
+        F: Fn(&duckdb::Connection) -> EtlResult<()> + Send + Sync + 'static,
+    {
+        let pool = self.streaming_pool()?;
+        let ddl = Arc::new(ddl);
+
         retry_with_backoff(
             RetryPolicy {
                 max_retries: MAX_COMMIT_RETRIES,
@@ -3130,25 +3106,25 @@ where
             |attempt: RetryAttempt<'_, etl::error::EtlError>| {
                 counter!(
                     ETL_DUCKLAKE_RETRIES_TOTAL,
-                    BATCH_KIND_LABEL => "schema_change",
-                    RETRY_SCOPE_LABEL => "schema_change",
+                    BATCH_KIND_LABEL => operation,
+                    RETRY_SCOPE_LABEL => operation,
                 )
                 .increment(1);
                 warn!(
                     attempt = attempt.retry_index,
                     max = attempt.max_retries,
                     table = %table_name,
+                    operation,
                     error = %super::diagnostics::query_log_detail(attempt.error),
-                    "ducklake schema change attempt failed, retrying"
+                    "ducklake ddl attempt failed, retrying"
                 );
             },
             || {
-                let table_name = table_name.clone();
-                let plan = Arc::clone(&plan);
+                let ddl = Arc::clone(&ddl);
                 run_duckdb_blocking(
                     Arc::clone(&pool),
                     Arc::clone(&self.blocking_slots),
-                    move |conn| apply_schema_plan_blocking(conn, &table_name, &plan),
+                    move |conn| ddl(conn),
                 )
             },
         )
@@ -3219,21 +3195,16 @@ where
             None if !active.is_empty() => build_reset_sorted_by_sql_ducklake(table_name),
             None => return Ok(()),
         };
-        let table_name = table_name.clone();
+        let ddl_table_name = table_name.clone();
 
-        run_duckdb_blocking(self.streaming_pool()?, Arc::clone(&self.blocking_slots), move |conn| {
-            conn.execute_batch(&ddl).map_err(|source| {
-                etl_error!(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake table sorting reconciliation failed",
-                    format_query_error_detail(&ddl),
-                    source: source
-                )
-            })?;
-            debug!(table = %table_name, "ducklake table sorting reconciled");
-            Ok(())
+        self.run_ddl_with_retry(table_name, "table_sorting", move |conn| {
+            run_ddl_transaction_blocking(conn, &ddl_table_name, || {
+                execute_ddl_blocking(conn, &ddl, "DuckLake table sorting reconciliation failed")
+            })
         })
-        .await
+        .await?;
+        debug!(table = %table_name, "ducklake table sorting reconciled");
+        Ok(())
     }
 
     /// Adds target replicated columns missing from the physical DuckLake table.
@@ -3405,12 +3376,12 @@ where
     ///
     /// Insert, Update, and Delete events are grouped by table and written in
     /// parallel, each table in its own async task, or together in shared
-    /// transactions when the streaming batch configuration asks for it. Each DuckDB attempt acquires
-    /// one blocking slot before entering `spawn_blocking`. Each table's ordered
-    /// CDC stream is split into atomic sub-batches, applied on a reused DuckDB
-    /// connection per retry attempt, and acknowledged through one per-table
-    /// streaming replay watermark so retries can safely detect already
-    /// committed work.
+    /// transactions when the streaming batch configuration asks for it. Each
+    /// DuckDB attempt acquires one blocking slot before entering
+    /// `spawn_blocking`. Each table's ordered CDC stream is split into
+    /// atomic sub-batches, applied on a reused DuckDB connection per retry
+    /// attempt, and acknowledged through one per-table streaming replay
+    /// watermark so retries can safely detect already committed work.
     async fn write_events_inner(&self, events: Vec<Event>) -> EtlResult<()> {
         let mut event_iter = events.into_iter().peekable();
 
@@ -3820,30 +3791,16 @@ where
             .destination_column_schemas(DUCKLAKE_COLUMN_NAME_MAPPING)
             .collect();
         let ddl = build_create_table_sql_ducklake(table_name, &column_schemas);
-        let table_name = table_name.clone();
+        let ddl_table_name = table_name.clone();
         let _checkpoint_guard = self.acquire_mutation_guard().await;
 
-        run_duckdb_blocking(
-            self.streaming_pool()?,
-            Arc::clone(&self.blocking_slots),
-            move |conn| -> EtlResult<()> {
-                debug!(table = %table_name, "ducklake create table begin");
-                match conn.execute_batch(&ddl) {
-                    Ok(()) => {}
-                    Err(error) if is_create_table_conflict(&error, table_name.table()) => {}
-                    Err(error) => {
-                        return Err(etl_error!(
-                            ErrorKind::DestinationQueryFailed,
-                            "DuckLake create table failed",
-                            format_query_error_detail(&ddl),
-                            source: error
-                        ));
-                    }
-                }
-                debug!(table = %table_name, "ducklake create table finished");
-                Ok(())
-            },
-        )
+        // Losing to a transaction that created this same table needs no special
+        // case: the replay finds the table and `if not exists` does nothing.
+        self.run_ddl_with_retry(table_name, "create_table", move |conn| {
+            run_ddl_transaction_blocking(conn, &ddl_table_name, || {
+                execute_ddl_blocking(conn, &ddl, "DuckLake create table failed")
+            })
+        })
         .await
     }
 
@@ -4615,14 +4572,15 @@ static OVERRIDDEN_SCHEMA_COMMIT_RETRY_COUNT: std::sync::LazyLock<Mutex<Option<St
 static COMPETING_SNAPSHOT_SEQUENCE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Makes the next `commits` schema-change commits for `table_name` lose the
-/// catalog snapshot race to a concurrent writer.
+/// Makes the next `commits` DDL commits for `table_name` (create, sort order,
+/// schema change, truncate or drop) lose the catalog snapshot race to a
+/// concurrent writer.
 #[cfg(feature = "test-utils")]
 pub fn arm_lose_schema_commits_for_tests(table_name: &str, commits: usize) {
     *LOSE_SCHEMA_COMMITS.lock() = Some((table_name.to_owned(), commits));
 }
 
-/// Commits a competing snapshot before an armed schema change commits.
+/// Commits a competing snapshot before an armed DDL transaction commits.
 #[cfg(feature = "test-utils")]
 fn maybe_commit_competing_snapshot_before_schema_commit_for_tests(
     conn: &duckdb::Connection,
