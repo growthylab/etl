@@ -49,7 +49,7 @@ use etl::{
         write_table_rows as write_table_rows_with_status, write_table_rows_with_batch_id,
     },
 };
-use etl_config::shared::DuckLakeCopyBufferConfig;
+use etl_config::shared::{DuckLakeCopyBufferConfig, DuckLakeSortBy, DuckLakeTableSortingConfig};
 use etl_destinations::ducklake::{
     DuckLakeDestination, DuckLakeStreamingBatchConfig, DuckLakeTableName, S3Config,
     table_name_to_ducklake_table_name,
@@ -2431,6 +2431,96 @@ async fn write_events_retries_schema_change_that_loses_snapshot_race() {
             (2, "After DDL".to_owned(), Some("after@example.com".to_owned())),
         ]
     );
+}
+
+/// Every DDL a table goes through outside a schema change is replayed when its
+/// COMMIT loses the catalog snapshot race: create, sort order, truncate, and
+/// the drop before a table is copied again.
+///
+/// Production 2026-12-07 12:27 UTC (growthylab/bayes#2212): the first create of
+/// `raw_mojito.connector_event_subscriptions` lost the race more often than
+/// `ducklake_max_retry_count` allows. The create committed once, so the table
+/// stayed `Errored` and was not replicated for 17 days.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn table_setup_ddl_retries_lost_snapshot_races() {
+    const LOST_COMMITS: usize = 3;
+
+    let _test_hook_guard = acquire_ducklake_test_hook_guard().await;
+    reset_ducklake_test_hooks();
+
+    let lake = create_test_lake("table_setup_ddl_retries_lost_snapshot_races").await;
+    let schema = make_schema(61, "public", "setup_race");
+    let replicated_table_schema = make_replicated_table_schema(&schema);
+    let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let store = MemoryStore::new();
+    store.store_table_schema(schema.clone()).await.unwrap();
+    let row = |id: i32| TableRow::new(vec![Cell::I32(id), Cell::String(format!("row {id}"))]);
+
+    // An empty source table still creates its destination table.
+    let destination =
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    arm_lose_schema_commits_for_tests(&table_name.id(), LOST_COMMITS);
+    destination
+        .write_table_rows_for_tests(&replicated_table_schema, vec![])
+        .await
+        .expect("a create that lost the snapshot race must be retried");
+    destination.shutdown().await.unwrap();
+
+    // The same table gets its sort order when a later start configures one.
+    let destination = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        1,
+        store.clone(),
+    )
+    .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..DuckLakeCopyBufferConfig::default() })
+    .table_sorting(DuckLakeTableSortingConfig {
+        default: Some(DuckLakeSortBy::PrimaryKey),
+        ..DuckLakeTableSortingConfig::default()
+    })
+    .build()
+    .await
+    .unwrap();
+    arm_lose_schema_commits_for_tests(&table_name.id(), LOST_COMMITS);
+    destination
+        .write_table_rows_for_tests(&replicated_table_schema, vec![row(1)])
+        .await
+        .expect("a sort order that lost the snapshot race must be retried");
+
+    arm_lose_schema_commits_for_tests(&table_name.id(), LOST_COMMITS);
+    destination
+        .truncate_table(&replicated_table_schema)
+        .await
+        .expect("a truncate that lost the snapshot race must be retried");
+    destination.write_table_rows_for_tests(&replicated_table_schema, vec![row(2)]).await.unwrap();
+
+    arm_lose_schema_commits_for_tests(&table_name.id(), LOST_COMMITS);
+    drop_table_for_copy_with_result(&destination, &replicated_table_schema)
+        .await
+        .expect("a drop that lost the snapshot race must be retried");
+    store.prepare_table_state_for_copy(schema.id).await.unwrap();
+    store.store_table_schema(schema).await.unwrap();
+    destination.write_table_rows_for_tests(&replicated_table_schema, vec![row(3)]).await.unwrap();
+
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table_name]).await;
+    let competing_tables: i64 = conn
+        .query_row(
+            "select count(*) from duckdb_tables() where table_name like 'competing_snapshot_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(competing_tables, 4 * LOST_COMMITS as i64, "every armed commit must lose once");
+    let ids = conn
+        .prepare(&format!("select id from {}", qualified_lake_table_name(&table_name)))
+        .unwrap()
+        .query_map([], |row| row.get::<_, i32>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(ids, vec![3], "truncated and dropped rows must be gone");
 }
 
 /// `write_events` recovers interrupted DDL before handling a relation event.
