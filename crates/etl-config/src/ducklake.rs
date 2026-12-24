@@ -241,8 +241,7 @@ pub fn ducklake_catalog_metadata_connect_options(
     }
 
     let mut options = PgConnectOptions::from_url(&url)
-        .map_err(DuckLakeCatalogConnectOptionsError::Sqlx)?
-        .clear_hostaddr();
+        .map_err(DuckLakeCatalogConnectOptionsError::Sqlx)?;
 
     if let Some(hostaddr) = hostaddr {
         options = options.hostaddr(*hostaddr);

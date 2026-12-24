@@ -322,7 +322,6 @@ impl IntoConnectOptions<SqlxConnectOptions> for PgConnectionConfig {
         let ssl_mode = if self.tls.enabled { SqlxSslMode::VerifyFull } else { SqlxSslMode::Prefer };
         let mut connect_options = SqlxConnectOptions::new_without_pgpass()
             .host(&self.host)
-            .clear_hostaddr()
             .username(&self.username)
             .port(self.port)
             .ssl_mode(ssl_mode)

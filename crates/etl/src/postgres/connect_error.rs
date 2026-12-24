@@ -2,7 +2,7 @@
 
 use std::{error::Error as _, io, time::Duration};
 
-use sqlx::{error::TcpConnectTimeout, postgres::PgConnectOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::time::timeout;
 use tokio_postgres::{Client, Config, Connection, Socket, config::Host, tls::MakeTlsConnect};
 
@@ -98,9 +98,6 @@ pub(super) fn migration_connect_error(
     description: &'static str,
 ) -> EtlError {
     let dial_error = match &error {
-        sqlx::Error::Io(io) if io.kind() == io::ErrorKind::TimedOut => {
-            matches!(io.get_ref(), Some(cause) if cause.is::<TcpConnectTimeout>())
-        }
         sqlx::Error::Io(io) => unreachable(io),
         _ => false,
     };
