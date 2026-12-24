@@ -29,8 +29,8 @@ static REGISTER_METRICS: Once = Once::new();
 /// Files smaller than this are usually too small to be efficient in object
 /// storage.
 pub(super) const SMALL_FILE_SIZE_BYTES: i64 = 5_000_000; // 5MB
-/// Frequency of background DuckLake metrics sampling.
-const METRICS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Default frequency of background DuckLake metrics sampling.
+pub(super) const DEFAULT_METRICS_SAMPLING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) const ETL_DUCKLAKE_POOL_SIZE: &str = "etl_ducklake_pool_size";
 pub(crate) const ETL_DUCKLAKE_BLOCKING_SLOT_WAIT_SECONDS: &str =
@@ -330,12 +330,14 @@ pub(super) fn spawn_ducklake_metrics_sampler(
     metadata_schema: String,
     metadata_pg_pool: PgPool,
     applied_tables: Arc<Mutex<HashSet<DuckLakeTableName>>>,
+    sampling_interval: Duration,
 ) -> EtlResult<DuckLakeMetricsSampler> {
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     let handle = tokio::spawn(run_ducklake_metrics_sampler(
         metadata_schema,
         metadata_pg_pool,
         applied_tables,
+        sampling_interval,
         shutdown_rx,
     ));
 
@@ -347,10 +349,11 @@ async fn run_ducklake_metrics_sampler(
     metadata_schema: String,
     metadata_pg_pool: PgPool,
     applied_tables: Arc<Mutex<HashSet<DuckLakeTableName>>>,
+    sampling_interval: Duration,
     mut shutdown_rx: watch::Receiver<()>,
 ) {
     let mut interval =
-        tokio::time::interval_at(Instant::now() + METRICS_POLL_INTERVAL, METRICS_POLL_INTERVAL);
+        tokio::time::interval_at(Instant::now() + sampling_interval, sampling_interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let inline_sampler =
         DuckLakePendingInlineSizeSampler::new(metadata_schema.clone(), metadata_pg_pool.clone());
